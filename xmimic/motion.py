@@ -87,8 +87,8 @@ def _gradient(x, dt):
 
 @partial(jax.tree_util.register_dataclass,
          data_fields=["root_p", "root_R", "root_v", "root_w", "q", "qd", "body_p", "body_R", "body_v", "body_w", "root_v_local",
-                      "root_w_local", "clip_id", "clip_start", "clip_end", "bin_clip", "bin_start", "frame_bin", "ref_contact"],
-         meta_fields=["names", "num_frames", "num_bins", "num_joints"])  # fmt: skip
+                      "root_w_local", "clip_id", "clip_start", "clip_end", "bin_clip", "bin_start", "frame_bin", "ref_contact", "goal_tab"],
+         meta_fields=["names", "num_frames", "num_bins", "num_joints", "goal_K"])  # fmt: skip
 @dataclasses.dataclass
 class Motion:
     """All clips concatenated along one frame axis. Per frame: root and joint state, tracked-body poses and velocities, the
@@ -117,6 +117,8 @@ class Motion:
     num_frames: int
     num_bins: int
     num_joints: int
+    goal_tab: jax.Array | None = None  # with_goal_tab: the goals of every frame, (num_frames, goal_dim(goal_K))
+    goal_K: int = 0
 
     def goal_dim(self, K: int) -> int:
         return K * (3 + 6 + 3 + 3 + 2 * self.num_joints)
@@ -129,12 +131,23 @@ class Motion:
 
     def goal(self, f, K: int):
         """The policy's goal, from the reference only: K future frames relative to the current reference frame (..., K*(15+2J))."""
+        if self.goal_tab is not None and K == self.goal_K:
+            return self.goal_tab[f]  # one row gather (an index past the last frame reads the last row, as the gathers below do)
         fut = self.future_frames(f, K)
         Ht = tr3(yaw_mat(self.root_R[f]))[..., None, :, :]
         dp = mv3(Ht, self.root_p[fut] - self.root_p[f][..., None, :])
         rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
         feats = jnp.concatenate((dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1)
         return feats.reshape(f.shape + (-1,))
+
+    def with_goal_tab(self, K: int) -> "Motion":
+        """This library with the goals of ALL frames as a table (num_frames, goal_dim(K)), written once by ``goal`` itself.
+        XLA fuses ``goal`` into the kernel of its consumer and computes the whole expression again for every output element.
+        With the table ``goal(f, K)`` is one row gather with the same numbers (XMIMIC_FAST_OPTS word goaltab, label MACH)."""
+        n, step = self.num_frames, 65536
+        rows = jax.jit(lambda m, f: m.goal(jnp.minimum(f, n - 1), K))
+        tab = np.concatenate([np.asarray(rows(self, jnp.arange(s, s + step, dtype=jnp.int32))) for s in range(0, n, step)])[:n]
+        return dataclasses.replace(self, goal_tab=jnp.asarray(tab), goal_K=K)  # (through host memory: no second copy on the card)
 
     def ref_state(self, f):
         return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]

@@ -35,6 +35,10 @@ _MOTION_CACHE = {}
 # small learner sizes for numerics (the program structure does not depend on the widths)
 SMALL = dict(num_envs=32, buffer_steps=48, pi_batch=64, wm_batch=64, enc_hidden="64,48,32,16", dec_hidden="64,48,32,16",
              wm_hidden="64,64,64", eprobe_share=0.0, critic_minibatches=4, critic_epochs=2, wm_batches=3)
+# TRACK NN: extra Config fields of a variant under test, "name=value:name=value" (values are strings, ints or floats)
+for _kv in filter(None, os.environ.get("XM_TEST_FLAGS", "").split(":")):
+    _k, _v = _kv.split("=", 1)
+    SMALL[_k] = type(getattr(Config, _k))(_v)
 
 
 def motion_for(kin, feet, clips=CLIPS):
@@ -51,6 +55,7 @@ def build(cls, cfg: Config, clips=CLIPS):
     """cls.__init__ without the simulators."""
     xm = cls.__new__(cls)
     xm.cfg = c = cfg
+    nets.configure(c)
     xm.mj_model, xm.meta = None, load_meta()
     meta = xm.meta
     xm.J = J = len(meta["joint_names"])
@@ -112,16 +117,25 @@ def make_state(xm, seed=0):
         buf[k_] = v.astype(buf[k_].dtype)
     buf["ptr"], buf["size"] = jnp.asarray(0, jnp.int32), jnp.asarray(T, jnp.int32)
 
-    pi, pi_b = nets.pi_init(next(ks), xm.obs_dim, xm.goal_dim, J, c.hist, enc_hidden=widths(c.enc_hidden), dec_hidden=widths(c.dec_hidden))
-    wm, wm_b = nets.wm_init(next(ks), xm.wm_in, xm.wm_out, widths(c.wm_hidden))
-    critic, critic_b = nets.critic_init(next(ks), xm.critic_in)
+    pi, pi_b = nets.pi_init(next(ks), xm.obs_dim, xm.goal_dim, J, c.hist, z_dim=c.z_dim, enc_hidden=widths(c.enc_hidden),
+                            dec_hidden=widths(c.dec_hidden), norm=c.pi_norm, out_gain=c.pi_out_gain)
+    wm, wm_b = nets.wm_init(next(ks), xm.wm_in, xm.wm_out, widths(c.wm_hidden), norm=c.wm_norm)
+    critic, critic_b = nets.critic_init(next(ks), xm.critic_in, norm=c.critic_norm)
     # a trained-looking world model and policy: non-zero output layers and LayerNorm affine parameters
     kk = next(ks)
     wm["net"][-1]["w"] = 0.02 * jax.random.normal(kk, wm["net"][-1]["w"].shape)
     wm["net"][-1]["b"] = 0.01 * jax.random.normal(next(ks), wm["net"][-1]["b"].shape)
     for layer in wm["net"][:-1]:
-        layer["ln_g"] = 1 + 0.1 * jax.random.normal(next(ks), layer["ln_g"].shape)
-        layer["ln_b"] = 0.1 * jax.random.normal(next(ks), layer["ln_b"].shape)
+        if "ln_g" in layer:
+            layer["ln_g"] = 1 + 0.1 * jax.random.normal(next(ks), layer["ln_g"].shape)
+            layer["ln_b"] = 0.1 * jax.random.normal(next(ks), layer["ln_b"].shape)
+    kn = jax.random.PRNGKey(4242)  # TRACK NN: every other norm leaf away from its start value (own key: the stream above is unchanged)
+    for is_wm, layer in [(True, l_) for l_ in wm["net"]] + [(False, l_) for l_ in [*pi["enc"], *pi["dec"], *critic["net"]]]:
+        for k_ in list(layer):
+            if k_ in ("w", "b") or (is_wm and k_ in ("ln_g", "ln_b")):
+                continue
+            kn, k1 = jax.random.split(kn)
+            layer[k_] = layer[k_] + 0.1 * jax.random.normal(k1, layer[k_].shape)
     pi["dec"][-1]["w"] = pi["dec"][-1]["w"] * 30.0
 
     @jax.jit

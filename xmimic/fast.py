@@ -31,6 +31,8 @@ World model
 
 from __future__ import annotations
 
+import os
+
 import jax
 import jax.numpy as jnp
 
@@ -46,6 +48,38 @@ from .rot import mat_to_6d, mm3, mv3, rot_angle_sq, tr3, yaw_mat
 BF16 = jnp.bfloat16
 sg = jax.lax.stop_gradient
 
+# TRACK NN generation 12 (MACH for --pi_sym 1 in the split and pair forms): XMIMIC_SYM_AT=grad projects the policy gradient onto the
+# mirror-tied set at the end of policy_part (on every learner card) and not at the start of policy_apply. Same numbers up to
+# fp32 summation order. Reason: with the projection inside the update stage the pair form lost 17 percent of its rate (H200,
+# apply2 7.5 ms of host time against 1.3 ms). Default = apply (the behaviour of NN_05).
+_SYM_AT_GRAD = os.environ.get("XMIMIC_SYM_AT", "apply") == "grad"
+
+
+@jax.custom_vjp
+def _gclip(carry, k):
+    """TRACK OPT (ALGO): the identity. In the backward pass the cotangent of each rollout (row) of the imagined step carry is
+    scaled down to at most k times the batch median of its norm, so a few diverging rollouts cannot set the policy gradient."""
+    return carry
+
+
+def _median(n):
+    """jnp.median of a vector, bit by bit: the two middle values by rank counts (ties by index), NaN if any value is NaN. One
+    pass over the (B, B) comparisons. jnp.median sorts, and XLA's sort is a chain of small kernels at every imagined step."""
+    B = n.shape[0]
+    i = jnp.arange(B)
+    rank = ((n[None, :] < n[:, None]) | ((n[None, :] == n[:, None]) & (i[None, :] < i[:, None]))).sum(1)
+    pick = lambda k: jnp.where(rank == k, n, 0.0).sum()  # noqa: E731
+    return jnp.where(jnp.isnan(n).any(), jnp.nan, (pick((B - 1) // 2) + pick(B // 2)) * 0.5)
+
+
+def _gclip_bwd(k, g):
+    n = jnp.sqrt(sum(jnp.square(x.astype(jnp.float32)).reshape(x.shape[0], -1).sum(-1) for x in jax.tree.leaves(g)))
+    s = jnp.minimum(1.0, k * _median(n) / (n + 1e-30))
+    return jax.tree.map(lambda x: x * s.reshape((-1,) + (1,) * (x.ndim - 1)).astype(x.dtype), g), jnp.zeros_like(k)
+
+
+_gclip.defvjp(lambda carry, k: (carry, k), _gclip_bwd)
+
 
 def keyed_map(f, keys):
     """[f(k) for k in keys] stacked, as one vmapped computation (vmapped threefry draws are bitwise the per-key draws)."""
@@ -59,12 +93,12 @@ class FastXMimic(XMimic):
 
     def _wm_step(self, wm, wm_b, S, a, xi_n, taps=None, defer=False):
         """nets.wm_step; returns (S1, the bf16 inputs of the world-model layers)."""
-        y, ins = self._mlp(wm["net"], nets.rn_apply(wm_b["in_norm"], nets.wm_inputs(S, a, xi_n)), jax.nn.silu, taps=taps, defer=defer)
+        y, ins = self._mlp(wm["net"], nets.rn_apply(wm_b["in_norm"], nets.wm_inputs(S, a, xi_n)), nets.WM_ACT, taps=taps, defer=defer)
         return nets.wm_integrate(S, y * nets.rn_std(wm_b["out_norm"], 1e-4) + wm_b["out_norm"]["mean"], CONTROL_DT), ins
 
     def _critic_apply(self, params, x_n):
         """nets.critic_apply on inputs already normalized (and cast to bf16, which the first layer does anyway)."""
-        return self._mlp(params["net"], x_n, jax.nn.elu)[0][..., 0]
+        return self._mlp(params["net"], x_n, nets.CRITIC_ACT)[0][..., 0]
 
     def _feet(self, x, comp):
         return jnp.stack([x[..., i, comp] for i in self.mdp.feet], -1)
@@ -106,19 +140,80 @@ class FastXMimic(XMimic):
         return jnp.concatenate((invariant_features(S), motion.q[f] - q, e_body, e_root, rel, xi_n), -1)
 
     # ------------------------------------------------------------------ policy batch
+    def _hard_mask(self):
+        """TRACK-XSALGO (PRE): frames whose reference root is tilted (R22 below hard_r22) now or within the next hard_lead frames."""
+        m = getattr(self, "_hard_np", None)
+        if m is None:
+            import numpy as np
+            c = self.cfg
+            low = np.asarray(self.motion.root_R)[:, 2, 2] < float(c.hard_r22)
+            cs, n = np.cumsum(low.astype(np.int64)), len(low)
+            end = np.asarray(self.motion.clip_end)[np.asarray(self.motion.clip_id)]  # the lead-in stays inside the frame's own clip
+            m = (cs[np.minimum(np.arange(n) + int(c.hard_lead), end)] - cs + low) > 0
+            self._hard_np = m
+            print(f"XSALGO hard frames: {int(m.sum())} of {n} ({100 * m.mean():.2f} percent), R22 below {float(c.hard_r22)}, lead {int(c.hard_lead)}", flush=True)
+        return jnp.asarray(m)
+
+    def _follow_w(self, env):
+        """TRACK-XSALGO generation 16 (--hard_follow): a weight per reset bin from the CURRENT failures. The reset rule's failure
+        average bin_fail, spread over the 6 bins before the fall (as --fail_lead 6), divided by its largest value."""
+        w = f = env["bin_fail"]
+        for _ in range(6):
+            w = jnp.zeros_like(w).at[self.sim.bin_prev].add(w)
+            f = f + w
+        return f / jnp.maximum(f.max(), 1e-9)
+
+    def _hard_windows(self, buf, key, B, k, fw=None):
+        """rb.sample_windows with Bh of the B windows drawn from 16 B candidates, windows that start on a hard frame first."""
+        Bh = int(round(self.cfg.hard_slots * B))
+        kt, ke, k1, k2, k3, k4 = jax.random.split(key, 6)
+        N = buf["s"].shape[1]
+        M = 16 * B
+        t_h = rb._uniform_int(k1, buf["size"] - k + 1, M)
+        e_h = jax.random.randint(k2, (M,), 0, N)
+        f_h = buf["f"][rb._row(buf, t_h), e_h]
+        hard = self._hard_mask()[f_h] & (jax.random.uniform(k3, (M,)) < self.cfg.hard_wm_p)
+        if fw is not None:  # --hard_follow: windows that start in a bin where the policy fails NOW (over a tenth of the worst bin) count as hard too
+            fb = self.motion.frame_bin[jnp.minimum(f_h, self.motion.num_frames - 1)]
+            hard = hard | ((fw[fb] > 0.1) & (jax.random.uniform(jax.random.fold_in(k3, 1), (M,)) < self.cfg.hard_follow))
+        ih = jnp.argsort((~hard).astype(jnp.int32), stable=True)[:Bh]
+        perm = jax.random.permutation(k4, B)
+        t0 = jnp.concatenate((t_h[ih], rb._uniform_int(kt, buf["size"] - k + 1, B - Bh)))[perm]
+        env = jnp.concatenate((e_h[ih], jax.random.randint(ke, (B - Bh,), 0, N)))[perm]
+        rows = rb._row(buf, t0[:, None] + jnp.arange(k))
+        out = {name: buf[name][rows, env[:, None]] for name in ("s", "s1", "a", "a_prev", "xi", "cut")}
+        d = out["cut"].astype(jnp.float32)
+        out["mask"] = jnp.cumprod(jnp.concatenate((jnp.ones((B, 1)), 1 - d[:, :-1]), -1), -1)
+        return out
+
     def sample_valid_starts(self, motion, buf, key, B):
         """rb.sample_starts(buf, key, 2B, hist) and the stable partition of the reference, but every field is gathered
         for the kept rows only (exact)."""
         H, hist = self.cfg.horizon, self.cfg.hist
         ka, ke = jax.random.split(key)
         N = buf["s"].shape[1]
-        age = rb._uniform_int(ka, buf["size"], 2 * B)
-        env = jax.random.randint(ke, (2 * B,), 0, N)
+        Bh = int(round(self.cfg.hard_slots * B))
+        Bu = B - Bh
+        age = rb._uniform_int(ka, buf["size"], 2 * Bu)
+        env = jax.random.randint(ke, (2 * Bu,), 0, N)
         row = rb._row(buf, age)
         f = buf["f"][row, env]
         ok = f + H <= motion.clip_end[motion.clip_id[f]]
-        idx = jnp.argsort((~ok).astype(jnp.int32), stable=True)[:B]
+        idx = jnp.argsort((~ok).astype(jnp.int32), stable=True)[:Bu]
         age, env, row = age[idx], env[idx], row[idx]
+        if Bh > 0:  # TRACK-XSALGO: Bh starts from 16 B candidates, hard frames first (each with chance hard_pi_p), then other valid ones
+            k1, k2, k3, k4 = jax.random.split(jax.random.fold_in(key, 977), 4)
+            M = 16 * B
+            age_h = rb._uniform_int(k1, buf["size"], M)
+            env_h = jax.random.randint(k2, (M,), 0, N)
+            f_h = buf["f"][rb._row(buf, age_h), env_h]
+            ok_h = f_h + H <= motion.clip_end[motion.clip_id[f_h]]
+            hard = self._hard_mask()[f_h] & (jax.random.uniform(k3, (M,)) < self.cfg.hard_pi_p)
+            ih = jnp.argsort(2 * (~ok_h).astype(jnp.int32) + (~hard).astype(jnp.int32), stable=True)[:Bh]
+            perm = jax.random.permutation(k4, B)
+            age = jnp.concatenate((age_h[ih], age))[perm]
+            env = jnp.concatenate((env_h[ih], env))[perm]
+            row = rb._row(buf, age)
         ep_step = buf["ep_step"][row, env]
         back = jnp.arange(hist - 1, -1, -1)
         back = jnp.minimum(back[None, :], ep_step[:, None])
@@ -136,9 +231,11 @@ class FastXMimic(XMimic):
         u = keyed_map(lambda k: jax.random.uniform(k, (B, D)), keys)
         return (2 * u - 1) * self.mdp.obs_noise
 
-    def imagine(self, pi, pi_b, wm, wm_b, critic, critic_b, motion, start, o_hist0, keys, taps=None):
+    def imagine(self, pi, pi_b, wm, wm_b, critic, critic_b, motion, start, o_hist0, keys, taps=None, rows=None):
         """XMimic.imagine with the hoisting described in the module docstring. ``taps`` (zeros per decoder layer): defer
-        the decoder's weight gradients (``policy_grads``)."""
+        the decoder's weight gradients (``policy_grads``). ``rows`` = (lo, hi, B_full): ``start`` and ``o_hist0`` are the
+        rows lo:hi of a batch of B_full rollouts (a policy update split over GPUs); the observation noise is then the
+        rows lo:hi of the full batch's draw, so every rollout sees the numbers it sees in the unsplit update."""
         c = self.cfg
         mdp, H, K, J, D = self.mdp, c.horizon, c.goal_frames, self.J, self.obs_dim
         defer = taps is not None
@@ -149,11 +246,11 @@ class FastXMimic(XMimic):
         F, F1 = F_all[:H], F_all[1:]
         G_all = motion.goal(F_all, K)
         G, g_H = G_all[:H], G_all[H]
-        Z = jnp.tanh(self._mlp(pi["enc"], nets.rn_apply(pi_b["goal_norm"], G), jax.nn.elu)[0])  # nets.pi_encode
+        Z = jnp.tanh(self._mlp(pi["enc"], nets.rn_apply(pi_b["goal_norm"], G), nets.PI_ACT)[0])  # nets.pi_encode
         off, q0, alpha = self.ref
         GR = (G[..., off : off + J] - q0) / alpha  # ref-skip term of pi_apply
         RR = motion.root_R[F1]  # reference root rotation in mdp.obs at frame f+1
-        NZ = self._noise(keys, B)  # mdp.add_noise for every step
+        NZ = self._noise(keys, B) if rows is None else self._noise(keys, rows[2])[:, rows[0] : rows[1]]  # mdp.add_noise for every step
         dq0 = xi[..., 1 : 1 + J]
         hn0 = nets.rn_apply(pi_b["obs_norm"], o_hist0).reshape(B, -1)  # normalized history, oldest first
         on = pi_b["obs_norm"]
@@ -163,29 +260,64 @@ class FastXMimic(XMimic):
             Rt = tr3(R)
             return jnp.concatenate((q - mdp.default_q - dq0, qd, mv3(Rt, w), -R[..., 2, :], a_prev, mat_to_6d(mm3(Rt, rr))), -1)
 
+        clip = (lambda carry: _gclip(carry, jnp.float32(c.pi_gclip))) if c.pi_gclip > 0 else (lambda carry: carry)  # TRACK OPT: pi_gclip
+
         def step(carry, x):
             S, hn, a_prev = carry
             z, gr, rr, nz, tp = x
-            a, ins = self._mlp(pi["dec"], jnp.concatenate((z, hn), -1), jax.nn.elu, taps=tp, defer=defer)
+            a, ins = self._mlp(pi["dec"], jnp.concatenate((z, hn), -1), nets.PI_ACT, taps=tp, defer=defer)
             a = a + gr
             S1, _ = self._wm_step(wm, wm_b, S, a, xi_n)
             o1 = obs(S1, a, rr) + nz
             hn1 = jnp.concatenate((hn[:, D:], nets.rn_apply(on, o1)), -1)
-            return (S1, hn1, a), (S1, a, a_prev, ins if defer else None)
+            return clip((S1, hn1, a)), (S1, a, a_prev, ins if defer else None)
 
         if c.imag_remat == "dots":
             step = jax.checkpoint(step, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
         elif c.imag_remat == "full":
             step = jax.checkpoint(step)
-        xs = (Z, GR, RR, NZ, tuple(taps) if defer else None)
-        (S_H, _, _), (S_all, A, Ap, dec_in) = jax.lax.scan(step, (S0, hn0, a_prev0), xs, unroll=True)
+        if fn.opt("ffistep"):  # the state glue of a step as one block on a packed state (fn.step_glue)
+            NF = 13 + 2 * J
+            im, isd = wm_b["in_norm"]["mean"], nets.rn_std(wm_b["in_norm"])
+            Cst = fn.step_consts(nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"], mdp.default_q, on["mean"], nets.rn_std(on), im, isd)
+            tail_m, tail_s = im[NF:], isd[NF:]
+            ft0 = (invariant_features(S0) - im[:NF]) / isd[:NF]
+            RR9 = RR.reshape(H, B, 9)
+
+            def step_k(carry, x):
+                X, ft, hn, a_prev = carry
+                z, gr, rr, nz, tp = x
+                a, ins = self._mlp(pi["dec"], jnp.concatenate((z, hn), -1), nets.PI_ACT, taps=tp, defer=defer)
+                a = a + gr
+                xw = jnp.concatenate((ft, (jnp.concatenate((a, xi_n), -1) - tail_m) / tail_s), -1)  # rn_apply(in_norm, wm_inputs(S, a, xi_n))
+                y, _ = self._mlp(wm["net"], xw, nets.WM_ACT)
+                X1, o1n, ft1 = fn.step_glue(X, y, a, rr, nz, dq0, Cst)
+                return clip((X1, ft1, jnp.concatenate((hn[:, D:], o1n), -1), a)), (X1, a, a_prev, ins if defer else None)
+
+            xs = (Z, GR, RR9, NZ, tuple(taps) if defer else None)
+            carry0 = (fn.pack_state(S0), ft0, hn0, a_prev0)
+            CB = fn.cbsplit()
+            if CB and H % CB == 0:  # groups of CB steps with a graph barrier on the state after each group (fn.cbsplit)
+                def group(carry, xg):
+                    (X, ft, hn, ap), ys = jax.lax.scan(step_k, carry, xg, unroll=True)
+                    return (fn.cb_barrier(X), ft, hn, ap), ys
+
+                xs_g = jax.tree.map(lambda x: x.reshape((H // CB, CB) + x.shape[1:]), xs)
+                (X_H, _, _, _), ys = jax.lax.scan(group, carry0, xs_g, unroll=True)
+                X_all, A, Ap, dec_in = jax.tree.map(lambda y: y.reshape((H,) + y.shape[2:]), ys)
+            else:
+                (X_H, _, _, _), (X_all, A, Ap, dec_in) = jax.lax.scan(step_k, carry0, xs, unroll=True)
+            S_H, S_all = fn.unpack_state(X_H), fn.unpack_state(X_all)
+        else:
+            xs = (Z, GR, RR, NZ, tuple(taps) if defer else None)
+            (S_H, _, _), (S_all, A, Ap, dec_in) = jax.lax.scan(step, (S0, hn0, a_prev0), xs, unroll=True)
         flat = lambda x: x.reshape((-1,) + x.shape[2:])  # noqa: E731
         Sf = tuple(flat(x) for x in S_all)
         F1f = flat(F1)
         fk = self.kin.forward(*Sf)
         r, anch = self._reward_fk(motion, Sf, F1f, flat(A), flat(Ap), fk, c.contact_reward)
         r = r.reshape(H, -1)
-        d = mdp.soft_termination(motion, Sf, F1f).reshape(H, -1)
+        d = mdp.soft_termination(motion, Sf, F1f, rot=c.term_rot).reshape(H, -1)
         # critic bootstrap on S_H from the same kinematics (the reference runs a second forward kinematics on S_H)
         unf = lambda x: x.reshape((H, -1) + x.shape[1:])  # noqa: E731
         bp_all = unf(fk[0])
@@ -195,7 +327,7 @@ class FastXMimic(XMimic):
         v_boot = self._critic_apply(critic, nets.rn_apply(critic_b["norm"], jnp.concatenate((feat_H, g_H), -1)))
         alive = jnp.cumprod(1 - d, 0)
         c_t = jnp.concatenate((jnp.ones_like(alive[:1]), alive[:-1]), 0)
-        disc = c.gamma ** jnp.arange(H, dtype=jnp.float32)[:, None]
+        disc = (c.pi_gam or c.gamma) ** jnp.arange(H, dtype=jnp.float32)[:, None]  # TRACK OPT: the actor's own reward discount
         Jr = (disc * c_t * r).sum(0) + c.gamma**H * alive[-1] * v_boot
         aux = {"S0": S0, "S_all": S_all, "F": F, "G": G, "g_H": g_H, "xi_n": xi_n, "r": r, "d": d, "c_t": c_t, "surv": alive[-1],
                "F_all": F_all, "G_all": G_all, "bp_all": sg(bp_all), "anch_all": jax.tree.map(sg, anch_all)}  # fmt: skip
@@ -246,16 +378,56 @@ class FastXMimic(XMimic):
         return critic, critic_b, opt_v, v_losses
 
     # ------------------------------------------------------------------ policy update
-    def policy_grads(self, carry, motion, start, o_hist0, keys):
+    def policy_grads(self, carry, motion, start, o_hist0, keys, rows=None):
         """(loss, aux, d loss / d pi) of the imagination, with the decoder's weight gradients deferred: bf16 zero taps on
         the decoder pre-activations collect the cotangents, ``fn.deferred_grads`` turns them into dW and db."""
         H = self.cfg.horizon
         B = start["f"].shape[0]
         args = (carry["pi_b"], carry["wm"], carry["wm_b"], carry["critic"], carry["critic_b"], motion, start, o_hist0, keys)
         taps0 = tuple(jnp.zeros((H, B, layer["w"].shape[1]), BF16) for layer in carry["pi"]["dec"])
-        (loss, aux), (g_pi, g_taps) = jax.value_and_grad(lambda p, t: self.imagine(p, *args, taps=t), argnums=(0, 1),
+        (loss, aux), (g_pi, g_taps) = jax.value_and_grad(lambda p, t: self.imagine(p, *args, taps=t, rows=rows), argnums=(0, 1),
                                                          has_aux=True)(carry["pi"], taps0)  # fmt: skip
-        return loss, aux, {"enc": g_pi["enc"], "dec": fn.deferred_grads(aux["dec_in"], g_taps)}
+        dg = fn.deferred_grads(aux["dec_in"], g_taps)  # w and b; the other leaves of a layer (norm gains) keep autodiff's gradient
+        if fn.opt("stacksum"):  # the stacks' column sums as a program output (fn.stack_stat)
+            aux["dx"] = fn.stack_stat(aux["dec_in"])
+        return loss, aux, {"enc": g_pi["enc"], "dec": [{**gl, "w": d["w"], "b": d["b"]} for gl, d in zip(g_pi["dec"], dg)]}
+
+    # ------------------------------------------------------------------ policy update split over GPUs (TRACK LAYOUT)
+    def policy_part(self, consts, carry, key, batch, lo, hi):
+        """The gradient stage of policy_update for the rows lo:hi of ``batch`` (same ``key`` on every GPU): the gradient of
+        the mean loss over these rows, its statistics, and the critic inputs of these rows. The rollouts of a batch are
+        independent, so the mean of the parts' gradients over equal parts is the gradient of the unsplit update (fp32
+        summation order aside). ``carry`` holds pi, pi_b, wm, wm_b, critic, critic_b."""
+        motion, H = consts["motion"], self.cfg.horizon
+        k_s, k_n, k_i, k_c = jax.random.split(key, 4)
+        start, o_hist0 = batch
+        B = start["f"].shape[0]
+        part = lambda t: jax.tree.map(lambda x: x[lo:hi], t)  # noqa: E731
+        loss, aux, grads = self.policy_grads(carry, motion, part(start), part(o_hist0), jax.random.split(k_i, H), rows=(lo, hi, B))
+        if _SYM_AT_GRAD:  # TRACK NN generation 12: the mirror projection inside the gradient program of each learner card
+            grads = self._symg("pi", grads)
+        rews = sg(aux["r"])
+        stats = {"pi": loss, "ir": ((aux["c_t"] * rews).sum(0) / H / 0.1).mean(), "surv": aux["surv"].mean()}
+        if "dx" in aux:
+            stats["dx"] = aux["dx"]
+        crit = {"feat": self.critic_features(motion, aux), "F": aux["F_all"], "r": rews, "d": sg(aux["d"])}
+        return grads, stats, crit, k_c
+
+    def policy_apply(self, carry, grads, pi_lr):
+        """The update stage of policy_update on the gradient of the whole batch: clips, MuonAdam step, weight average.
+        ``carry`` holds pi, pi_b, opt_pi, avg, avg_n, nonfinite. -> (the updated entries, gradient norm)."""
+        c = self.cfg
+        if not _SYM_AT_GRAD:  # (the projection is linear: projected parts give the projected mean)
+            grads = self._symg("pi", grads)
+        grads, gn = optim.clip_by_global_norm(grads, 1.0)
+        if c.pi_clip_value > 0:
+            grads = jax.tree.map(lambda g: jnp.clip(g, -c.pi_clip_value, c.pi_clip_value), grads)
+        finite = jnp.isfinite(gn)
+        grads = jax.tree.map(lambda g: jnp.where(finite, g, 0.0), grads)
+        pi, opt_pi = fn.optim_step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite, unit=c.pi_unit)
+        avg = optim.ema(carry["avg"], (pi, carry["pi_b"]), c.pi_ema, carry["avg_n"] == 0)
+        return {"pi": pi, "opt_pi": opt_pi, "avg": avg, "avg_n": carry["avg_n"] + 1,
+                "nonfinite": carry["nonfinite"] + (~finite).astype(jnp.int32)}, gn  # fmt: skip
 
     def policy_update(self, consts, carry, key, lr, pi_lr, batch=None, critic_out=False):
         """XMimic.policy_update. ``critic_out``: skip the critic phase and return its inputs instead, for a critic that runs
@@ -265,30 +437,66 @@ class FastXMimic(XMimic):
         k_s, k_n, k_i, k_c = jax.random.split(key, 4)
         start, o_hist0 = batch if batch is not None else self.sample_policy_batch(consts, carry["buf"], k_s)
         keys = jax.random.split(k_i, H)
-        loss, aux, grads = self.policy_grads(carry, motion, start, o_hist0, keys)
+        # XMIMIC_PI_DELAY=1 (TRACK LAYOUT, label ALGO, a test): the gradient is taken at the policy BEFORE the last update
+        # (opt_pi["pi_old"]) and applied to the current policy. This is the update rule of two policy learner cards that
+        # work half a period apart (each gradient is one update old). Off: the published update.
+        # XMIMIC_PI_DELAY=2 (generation 6): only every second update (odd update count) takes the old policy. This is the
+        # rule of two learner cards with the learner state on card 1: card 1 takes its gradient at the newest policy and
+        # updates, card 2 works side by side on the policy before that update.
+        delay = "pi_old" in carry["opt_pi"]
+        g_carry = carry
+        if delay:
+            pi_g = carry["opt_pi"]["pi_old"]
+            if os.environ.get("XMIMIC_PI_DELAY", "0") == "2":
+                odd = (carry["avg_n"] % 2) == 1
+                pi_g = jax.tree.map(lambda o, n: jnp.where(odd, o, n), pi_g, carry["pi"])
+            g_carry = {**carry, "pi": pi_g}
+        loss, aux, grads = self.policy_grads(g_carry, motion, start, o_hist0, keys)
+        grads = self._symg("pi", grads)
         grads, gn = optim.clip_by_global_norm(grads, 1.0)
         if c.pi_clip_value > 0:
             grads = jax.tree.map(lambda g: jnp.clip(g, -c.pi_clip_value, c.pi_clip_value), grads)
         finite = jnp.isfinite(gn)
         grads = jax.tree.map(lambda g: jnp.where(finite, g, 0.0), grads)
-        pi, opt_pi = fn.optim_step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite)
+        opt_in = {k: v for k, v in carry["opt_pi"].items() if k != "pi_old"}
+        pi, opt_pi = fn.optim_step(carry["pi"], grads, opt_in, self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite, unit=c.pi_unit)
+        if delay:
+            opt_pi = {**opt_pi, "pi_old": jax.tree.map(lambda x: x + 0, carry["pi"])}
         avg = optim.ema(carry["avg"], (pi, carry["pi_b"]), c.pi_ema, carry["avg_n"] == 0)
         rews = sg(aux["r"])
         stats = {"pi": loss, "ir": ((aux["c_t"] * rews).sum(0) / H / 0.1).mean(), "gn": gn, "surv": aux["surv"].mean()}
+        if "dx" in aux:
+            stats["dx"] = aux["dx"]
         new = {"pi": pi, "opt_pi": opt_pi, "avg": avg, "avg_n": carry["avg_n"] + 1, "nonfinite": carry["nonfinite"] + (~finite).astype(jnp.int32)}
+        if critic_out and os.environ.get("XMIMIC_CRIT_FEAT_W", "0") in ("1", "2"):
+            # TRACK LAYOUT generation 5 (MACH candidate): the critic features of the H+1 states are needed only by the critic
+            # fit, which runs on the world-model card (critic_offload). Send the imagination's kinematics instead, and let
+            # that card call critic_features (multi_gpu.crit_learner). The policy card is the period of AWL and AWLP.
+            kin = {"S0": tuple(sg(x) for x in aux["S0"]), "S_all": tuple(sg(x) for x in aux["S_all"]), "F_all": aux["F_all"],
+                   "xi_n": sg(aux["xi_n"]), "bp_all": aux["bp_all"], "anch_all": aux["anch_all"]}  # fmt: skip
+            crit = {"aux": kin, "F": aux["F_all"], "r": rews, "d": sg(aux["d"]), "k": k_c, "lr": lr}
+            if os.environ.get("XMIMIC_CRIT_FEAT_W", "0") == "2":  # CHECK MODE: the features of this card travel too, the
+                crit["feat"] = self.critic_features(motion, aux)  # world-model card compares them with the ones it builds
+            return {**carry, **new}, stats, crit
         if critic_out:
-            crit = {"feat": self.critic_features(motion, aux), "F": aux["F_all"], "r": rews, "d": sg(aux["d"]), "k": k_c, "lr": lr}
+            feat = self.critic_features(motion, aux)
+            if os.environ.get("XMIMIC_CRIT_FEAT_ZERO", "0") == "1":
+                # TRACK LAYOUT generation 5, a SPEED CELL, NOT a training mode: the policy program sends zeros instead of the
+                # critic features, so XLA drops their kernels. The rate against the normal run is the upper bound of what
+                # "critic features built on the world-model card" can give (the policy card is the period of AWLP and AWL).
+                feat = jnp.zeros(feat.shape, feat.dtype)
+            crit = {"feat": feat, "F": aux["F_all"], "r": rews, "d": sg(aux["d"]), "k": k_c, "lr": lr}
             return {**carry, **new}, stats, crit
         X = jnp.concatenate((self.critic_features(motion, aux), aux["G_all"]), -1)
         critic, critic_b, opt_v, v_losses = self.critic_fit(carry, X, rews, sg(aux["d"]), k_c, lr)
-        stats = {"pi": loss, "v": v_losses[-1], **{k: stats[k] for k in ("ir", "gn", "surv")}}
+        stats = {"pi": loss, "v": v_losses[-1], **{k: stats[k] for k in ("ir", "gn", "surv", "dx") if k in stats}}
         return {**carry, **new, "critic": critic, "critic_b": critic_b, "opt_v": opt_v}, stats
 
     # ------------------------------------------------------------------ world model
-    def sample_wm_batch(self, buf, key):
+    def sample_wm_batch(self, buf, key, fw=None):
         """rb.sample_windows plus the mirroring of the reference wm_update (exact)."""
         c, mir, n = self.cfg, self.mirror, self.n_mirror
-        w = rb.sample_windows(buf, key, c.wm_batch, c.wm_window)
+        w = self._hard_windows(buf, key, c.wm_batch, c.wm_window, fw) if c.hard_slots > 0 else rb.sample_windows(buf, key, c.wm_batch, c.wm_window)
         if n > 0:
             ms = lambda x: flatten_state(mir.state(unflatten_state(x)))  # noqa: E731
             for k_, f_ in (("s", ms), ("s1", ms), ("a", mir.joints), ("a_prev", mir.joints), ("xi", mir.xi)):
@@ -329,15 +537,18 @@ class FastXMimic(XMimic):
         (loss, (e_last, ins)), (g, g_taps) = jax.value_and_grad(lambda p, t: self.wm_loss(p, wm_b, w, pre, t),
                                                                 argnums=(0, 1), has_aux=True)(wm, taps0)  # fmt: skip
         dg = fn.deferred_grads(ins, g_taps)
-        grads = {"net": [{**gl, "w": d["w"], "b": d["b"]} for gl, d in zip(g["net"], dg)]}
+        fb = fn.opt("ffiln")  # the LayerNorm block returns the bias gradient of its layer itself
+        grads = {"net": [{**gl, "w": d["w"], "b": gl["b"] if fb and "ln_g" in gl else d["b"]} for gl, d in zip(g["net"], dg)]}
+        grads = self._symg("wm", grads)
         grads, _ = optim.clip_by_global_norm(grads, 1.0)
-        wm, opt = fn.optim_step(wm, grads, carry["opt_wm"], self.wm_mask, lr, betas=(0.9, 0.999))
+        wm, opt = fn.optim_step(wm, grads, carry["opt_wm"], self.wm_mask, lr, betas=(0.9, 0.999), unit=c.wm_unit)
         m = w["mask"][:, -1]
         return {**carry, "wm": wm, "opt_wm": opt}, {"wm": loss / c.wm_window, "wm8": (e_last * m).sum() / jnp.maximum(m.sum(), 1)}
 
     def wm_updates(self, carry, k_w, lr):
         """The iteration's wm_batches world-model updates; all windows sampled up front (keys as in the reference)."""
         keys = jax.random.split(k_w, self.cfg.wm_batches)
-        W = keyed_map(lambda k: self.sample_wm_batch(carry["buf"], k), keys)
+        fw = self._follow_w(carry["env"]) if self.cfg.hard_follow > 0 and self.cfg.hard_slots > 0 and "env" in carry else None  # one-card form only
+        W = keyed_map(lambda k: self.sample_wm_batch(carry["buf"], k, fw), keys)
         PRE = jax.vmap(lambda w: self._wm_targets(w, carry["wm_b"]))(W)
         return jax.lax.scan(lambda cr, wp: self.wm_update_presampled(cr, wp[0], wp[1], lr), carry, (W, PRE))

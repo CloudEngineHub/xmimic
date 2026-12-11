@@ -13,6 +13,7 @@ program. xmimic/fast.py computes the same algorithm with fewer, larger GPU kerne
 
 from __future__ import annotations
 
+import os
 from functools import partial
 
 import jax
@@ -20,7 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import buffer as rb
-from . import nets, optim
+from . import nabla_fast, nets, optim, sym
 from .config import Config
 from .kin import Kinematics
 from .mdp import MDP, flatten_state, inv_dim, obs_dim, state_dim, unflatten_state
@@ -30,6 +31,63 @@ from .sim import Sim
 
 # floors of the world model's per-dimension error scale: position, rotation, linear and angular velocity (then joints)
 ERR_FLOOR_PARTS = ((3, 3e-3), (3, 5e-3), (3, 2e-2), (3, 5e-2))
+def hist_read(oh, p, valid):
+    """The history in time order (oldest first) of a ring whose next write slot is p: position j reads the slot of age
+    min(H - 1 - j, valid - 1). A slot older than the world's last reset reads the reset observation, as the fill did."""
+    H = oh.shape[1]
+    age = jnp.minimum(H - 1 - jnp.arange(H, dtype=jnp.int32)[None], valid[:, None] - 1)
+    return jnp.take_along_axis(oh, ((p - 1 - age) % H)[:, :, None], axis=1)
+
+
+def hist_ring(carry):
+    """TRACK PHYSICS generation 21 (XMIMIC_TAIL_LEAN=1): (the carry with the observation history as a ring: "oh_ring" = (next
+    write slot, valid slots per world), the function that puts the history back into time order). A collection loop then
+    writes one slot per step in place: no shift of the whole history and no copy of it. The numbers are the same."""
+    if os.environ.get("XMIMIC_TAIL_LEAN", "0") != "1":
+        return carry, lambda cr: cr
+    oh = carry["obs_hist"]
+    ring = (jnp.zeros((), jnp.int32), jnp.full((oh.shape[0],), oh.shape[1], jnp.int32))  # time order = a ring at slot 0, all valid
+
+    def restore(cr):
+        return {**{k: v for k, v in cr.items() if k != "oh_ring"}, "obs_hist": hist_read(cr["obs_hist"], *cr["oh_ring"])}
+
+    return {**carry, "oh_ring": ring}, restore
+
+
+def pi_packed(carry):
+    """TRACK PHYSICS generation 24 (XMIMIC_TAIL_LEAN=1): (the carry with the policy's weights in the GEMM form of
+    nets.mlp_pack, the function that puts the policy back). The weights do not change inside a collection loop: their bf16
+    cast and their padding then run once in front of the loop and not at every step. The numbers are the same."""
+    if os.environ.get("XMIMIC_TAIL_LEAN", "0") != "1":
+        return carry, lambda cr: cr
+    pi = carry["pi"]
+    return {**carry, "pi": {**pi, "enc": nets.mlp_pack(pi["enc"]), "dec": nets.mlp_pack(pi["dec"])}}, lambda cr: {**cr, "pi": pi}
+
+
+RN_GROUPS = (("pi_b", ("obs_norm", "goal_norm")), ("wm_b", ("in_norm", "out_norm", "inc_norm")))
+
+
+def rn_packed(carry):
+    """TRACK PHYSICS generation 21 (XMIMIC_RN_FUSE=1): (the carry with the five normalizers of collect_step as two packed
+    leaves and one count under "rn_pk", the function that puts the five dicts back). A collection loop carries the packed
+    form: a step then emits no split and no copy of a normalizer leaf. The numbers are the same."""
+    if os.environ.get("XMIMIC_RN_FUSE", "0") != "1":
+        return carry, lambda cr: cr
+    dims = {g: [carry[g][k]["mean"].shape[0] for k in ks] for g, ks in RN_GROUPS}
+    pk = {g: {f: jnp.concatenate([carry[g][k][f] for k in ks]) for f in ("mean", "var")} for g, ks in RN_GROUPS}
+    pk["count"] = carry["pi_b"]["obs_norm"]["count"]  # the five are only ever updated together: one count
+
+    def restore(cr):
+        pk, out = cr["rn_pk"], {k: v for k, v in cr.items() if k != "rn_pk"}
+        for g, ks in RN_GROUPS:
+            cut = np.cumsum(dims[g])[:-1]
+            out[g] = {k: {"mean": m, "var": v, "count": pk["count"]}
+                      for k, m, v in zip(ks, jnp.split(pk[g]["mean"], cut), jnp.split(pk[g]["var"], cut))}  # fmt: skip
+        return out
+
+    return {**{k: v for k, v in carry.items() if k not in ("pi_b", "wm_b")}, "rn_pk": pk}, restore
+
+
 STAT_KEYS = ("r", "n_done", "ep_len_sum", "ep_ret_norm_sum", "term_sum")  # collection statistics, summed per iteration
 
 
@@ -74,11 +132,15 @@ class Mirror:
 class XMimic:
     """The model, the motion library, the simulators and every step of the training iteration as jittable functions."""
 
+    sym = None  # INTEGRATE generation 10: class default of NN_05's mirror maps, for trainers built without __init__ (tests/harness.py)
+
     def __init__(self, cfg: Config, probes: bool | None = None):
         """``probes``: build the in-loop probe simulator (default: whenever cfg.eprobe_share > 0). The multi-GPU layouts
         build the trainer without it and run the probe sweeps elsewhere."""
         self.cfg = c = cfg
         nets.MM_OUT = jnp.bfloat16  # torch-autocast matmul outputs (see nets.MM_OUT)
+        nets.configure(c)  # TRACK NN: activations
+        nabla_fast.configure(c)  # TRACK PHYSICS: --nabla_hull, --nabla_defer (before the first Sim)
         self.mj_model, self.meta = load_model()
         assert c.njmax > 0, "--njmax must be positive (BlinkMimic: 500)"
         self.meta["sim"]["njmax"] = c.njmax
@@ -86,11 +148,16 @@ class XMimic:
         self.J = J = len(meta["joint_names"])
         self.kin = Kinematics(meta)
         feet = [meta["tracked_bodies"].index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
-        self.sim = Sim(self.mj_model, meta, c.num_envs, None, gamma=c.gamma, fail_reset=c.fail_reset)
+        self.sim = Sim(self.mj_model, meta, c.num_envs, None, gamma=c.gamma, fail_reset=c.fail_reset, physics=c.physics,
+                       nabla_iters=c.nabla_iters, max_episode_steps=c.max_episode_steps)
+        self.sim.owner = self  # PROBE generation 9: the reset rule reads its options through self.cfg at trace time
         self.layout = self.sim.layout
         self.mdp = MDP(self.kin, meta["default_joint_pos"], feet, self.layout.dim)
         self.sim.mdp = self.mdp
+        self.sim.set_physics(c.phys_call, c.phys_graph, c.phys_fuse, c.phys_dense, cull=c.phys_cull)
         self.motion = load_motion(c.motion_dir, self.kin, feet)
+        if "goaltab" in os.environ.get("XMIMIC_FAST_OPTS", "").split(","):  # every goal as one row gather (Motion.with_goal_tab)
+            self.motion = self.motion.with_goal_tab(c.goal_frames)
         self.goal_dim = self.motion.goal_dim(c.goal_frames)
         self.obs_dim = obs_dim(J)
         self.critic_in = inv_dim(J) + self.mdp.critic_extra + self.goal_dim
@@ -98,13 +165,16 @@ class XMimic:
         self.wm_out = 12 + 2 * J
         self.ref = (GOAL_Q_OFFSET, np.asarray(meta["default_joint_pos"], np.float32), np.asarray(meta["action_scale"], np.float32))
         self.mirror = Mirror(meta["joint_names"], self.layout)
+        self.sym = sym.build(self) if (c.pi_sym or c.wm_sym) else None  # TRACK NN: mirror maps of the tied networks
         self.err_floor = np.concatenate([np.full((n,), v, np.float32) for n, v in ERR_FLOOR_PARTS]
                                         + [np.full((J,), 3e-3, np.float32), np.full((J,), 5e-2, np.float32)])  # fmt: skip
         self.n_mirror = int(c.wm_batch * c.wm_mirror)
         self.probes = c.eprobe_share > 0 if probes is None else probes
         self.make_probe_tiles()
         if self.probes:
-            self.penv = Sim(self.mj_model, meta, self.P, self.mdp, eval_mode=True, gamma=c.gamma)
+            self.penv = Sim(self.mj_model, meta, self.P, self.mdp, eval_mode=True, gamma=c.gamma, physics=c.probe_physics,
+                            nabla_iters=c.nabla_iters)
+            self.penv.set_physics(c.phys_call, c.phys_graph, c.phys_fuse, c.phys_dense, cull=c.phys_cull)
 
     def make_probe_tiles(self):
         """Probe worlds: one per tile of ``eprobe_tile`` frames of every clip (ep_tile: each tile's first frame), and the
@@ -113,6 +183,12 @@ class XMimic:
         cs, ce = np.asarray(mo.clip_start), np.asarray(mo.clip_end)
         self.ep_tile = np.concatenate([np.arange(cs[i], ce[i] - 1, c.eprobe_tile) for i in range(len(cs))]).astype(np.int32)
         self.P = int(self.ep_tile.shape[0])
+        # relay probes (PROBE track, --eprobe_relay): the next tile of the same clip, a clip's last tile wraps to its first
+        tclip = np.asarray(mo.clip_id)[self.ep_tile]
+        nxt_t = np.arange(self.P) + 1
+        same = (nxt_t < self.P) & (tclip[np.minimum(nxt_t, self.P - 1)] == tclip)
+        first_t = np.searchsorted(tclip, tclip, side="left")
+        self.ep_cyc = np.where(same, nxt_t, first_t).astype(np.int32)
         nb = mo.num_bins
         nxt = np.arange(nb) + 1
         bc = np.asarray(mo.bin_clip)
@@ -124,10 +200,17 @@ class XMimic:
         c, J = self.cfg, self.J
         ks = jax.random.split(key, 6)
         model_b, env = self.sim.init(ks[0], self.motion)
-        pi, pi_b = nets.pi_init(ks[1], self.obs_dim, self.goal_dim, J, c.hist, enc_hidden=widths(c.enc_hidden),
-                                dec_hidden=widths(c.dec_hidden))  # fmt: skip
-        wm, wm_b = nets.wm_init(ks[2], self.wm_in, self.wm_out, widths(c.wm_hidden))
-        critic, critic_b = nets.critic_init(ks[3], self.critic_in)
+        pi, pi_b = nets.pi_init(ks[1], self.obs_dim, self.goal_dim, J, c.hist, z_dim=c.z_dim, enc_hidden=widths(c.enc_hidden),
+                                dec_hidden=widths(c.dec_hidden), norm=c.pi_norm, out_gain=c.pi_out_gain)  # fmt: skip
+        wm, wm_b = nets.wm_init(ks[2], self.wm_in, self.wm_out, widths(c.wm_hidden), norm=c.wm_norm)
+        critic, critic_b = nets.critic_init(ks[3], self.critic_in, norm=c.critic_norm)
+        if self.sym is not None:  # TRACK NN: tied start weights (the variance of the default init is kept)
+            if os.environ.get("XMIMIC_SYM_CHECK", "1") != "0":
+                sym.check(self, self.sym)
+            if c.pi_sym:
+                pi = sym.proj_tree(pi, self.sym["pi"], init=True)
+            if c.wm_sym:
+                wm = sym.proj_tree(wm, self.sym["wm"], init=True)
         self.pi_mask = {"enc": nets.muon_mask(pi["enc"]), "dec": nets.muon_mask(pi["dec"])}
         self.wm_mask = {"net": nets.muon_mask(wm["net"])}
         self.critic_mask = jax.tree.map(lambda _: False, critic)
@@ -141,6 +224,9 @@ class XMimic:
             "dec_nd": jnp.zeros((), jnp.float32), "dec_rs": jnp.zeros((), jnp.float32),
             "nonfinite": jnp.zeros((), jnp.int32), "sim_steps": jnp.zeros((), jnp.float32),
         }  # fmt: skip
+        if os.environ.get("XMIMIC_PI_DELAY", "0") in ("1", "2"):  # TRACK LAYOUT test (ALGO): gradient at the policy before the last update
+            assert c.learner == "fast", "XMIMIC_PI_DELAY needs the fast learner"
+            carry["opt_pi"] = {**carry["opt_pi"], "pi_old": jax.tree.map(jnp.copy, pi)}
         consts = {"motion": self.motion, "model": model_b}
         if self.probes:
             model_p, pst = self.penv.init(ks[5], self.motion)
@@ -150,9 +236,17 @@ class XMimic:
                            "stop": jnp.zeros((P,), jnp.int32), "fcap": jnp.zeros((P,), jnp.int32), "left": jnp.zeros((), jnp.int32),
                            "pending": jnp.zeros((), bool), "snap": jax.tree.map(jnp.copy, carry["avg"]),
                            "ep_fail": jnp.zeros(self.motion.num_bins), "n_fail": jnp.zeros((), jnp.int32)}  # fmt: skip
+            if c.eprobe_relay:  # the tile each probe world plays now, and whether a first relay sweep has run
+                carry["ep"].update(tix=jnp.arange(P, dtype=jnp.int32), relay_ok=jnp.zeros((), bool))
         # no weakly typed leaves: a jitted program returns strong types, and a weak input would force a second compile
         strong = lambda x: jnp.asarray(x, dtype=x.dtype) if isinstance(x, jax.Array) and x.weak_type else x  # noqa: E731
         return jax.tree.map(strong, consts), jax.tree.map(strong, carry)
+
+    def _symg(self, name, grads):
+        """TRACK NN (--pi_sym, --wm_sym): a gradient projected onto the mirror-equivariant weights (xmimic/sym.py)."""
+        if self.sym is None or not getattr(self.cfg, name + "_sym"):
+            return grads
+        return sym.proj_tree(grads, self.sym[name])
 
     # ------------------------------------------------------------------ 1. collection
     def collect_step(self, consts, carry, key):
@@ -164,34 +258,81 @@ class XMimic:
         o = sim.observe(motion, env, k_noise)
         fresh = env["ep_step"] == 0
         oh = carry["obs_hist"]
-        oh = jnp.where(fresh[:, None, None], jnp.broadcast_to(o[:, None], oh.shape), jnp.concatenate((oh[:, 1:], o[:, None]), 1))
+        ring = carry.get("oh_ring")  # TRACK PHYSICS generation 21: the history as a ring inside a collection loop (hist_ring)
+        if ring is not None:
+            p, valid = ring
+            oh = jax.lax.dynamic_update_slice(oh, o[:, None], (jnp.zeros((), jnp.int32), p, jnp.zeros((), jnp.int32)))  # one slot, in place
+            ring = ((p + 1) % oh.shape[1], jnp.where(fresh, 1, jnp.minimum(valid + 1, oh.shape[1])))
+            oh_pi = hist_read(oh, *ring)
+        else:
+            oh = jnp.where(fresh[:, None, None], jnp.broadcast_to(o[:, None], oh.shape), jnp.concatenate((oh[:, 1:], o[:, None]), 1))
+            oh_pi = oh
         g = motion.goal(env["f"], c.goal_frames)
-        pi_b = {"obs_norm": nets.rn_update(carry["pi_b"]["obs_norm"], o), "goal_norm": nets.rn_update(carry["pi_b"]["goal_norm"], g)}
-        a = nets.pi_apply(carry["pi"], pi_b, oh, g, self.ref)
+        rn_fuse = os.environ.get("XMIMIC_RN_FUSE", "0") == "1"  # TRACK PHYSICS generation 12: one reduction per normalizer
+        pk = carry.get("rn_pk")  # TRACK PHYSICS generation 21: the packed normalizers of a collection loop (rn_packed)
+        if pk is not None:
+            cnt, no = pk["count"], o.shape[-1]
+            rows = lambda xs: jnp.concatenate([v.reshape(-1, v.shape[-1]).astype(jnp.float32) for v in xs], -1)  # noqa: E731
+            pi_pk = nets.rn_update_fused(pk["pi_b"], rows((o, g)), count=cnt)
+            if c.pi_sym:
+                pi_pk = sym.rn(pi_pk, sym.cat(self.sym["obs"], self.sym["goal"]))
+            pi_b = {"obs_norm": {f: pi_pk[f][:no] for f in ("mean", "var")}, "goal_norm": {f: pi_pk[f][no:] for f in ("mean", "var")}}
+        elif rn_fuse:  # the five normalizers of this step share one count (they are only ever updated here, together)
+            cnt = carry["pi_b"]["obs_norm"]["count"]
+            # TRACK PHYSICS generation 20: two packed updates in place of five
+            first, second = nets.rn_update_packed((carry["pi_b"]["obs_norm"], carry["pi_b"]["goal_norm"]), (o, g), cnt)
+            pi_b = {"obs_norm": first, "goal_norm": second}
+        else:
+            rn = nets.rn_update
+            pi_b = {"obs_norm": nets.rn_update(carry["pi_b"]["obs_norm"], o), "goal_norm": nets.rn_update(carry["pi_b"]["goal_norm"], g)}
+        if c.pi_sym and pk is None:  # TRACK NN: mirror-symmetric normalizer statistics
+            pi_b = {"obs_norm": sym.rn(pi_b["obs_norm"], self.sym["obs"]), "goal_norm": sym.rn(pi_b["goal_norm"], self.sym["goal"])}
+        a = nets.pi_apply(carry["pi"], pi_b, oh_pi, g, self.ref)
         a = jnp.clip(a + c.action_noise * jax.random.normal(k_act, a.shape), -20, 20)
         env, out = sim.step_core(consts["model"], motion, env, a)
         buf = rb.add(carry["buf"], out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-        wb = carry["wm_b"]
-        wm_b = {"in_norm": nets.rn_update(wb["in_norm"], nets.wm_inputs(S0, out["a"], self.layout.normalize(out["xi"]))),
-                "out_norm": nets.rn_update(wb["out_norm"], nets.wm_targets(S0, S1, CONTROL_DT)),
-                "inc_norm": nets.rn_update(wb["inc_norm"], nets.increments(S0, S1))}  # fmt: skip
+        wb = carry.get("wm_b")
+        wm_x = (nets.wm_inputs(S0, out["a"], self.layout.normalize(out["xi"])), nets.wm_targets(S0, S1, CONTROL_DT), nets.increments(S0, S1))
+        wm_k = ("in_norm", "out_norm", "inc_norm")
+        if pk is not None:
+            wm_pk = nets.rn_update_fused(pk["wm_b"], rows(wm_x), count=cnt)
+            if c.wm_sym:
+                wm_pk = sym.rn(wm_pk, sym.cat(self.sym["wm_in"], self.sym["wm_out"], self.sym["wm_out"]))
+        elif rn_fuse:
+            wm_b = dict(zip(wm_k, nets.rn_update_packed([wb[k] for k in wm_k], wm_x, cnt)))
+        else:
+            wm_b = {k: rn(wb[k], x) for k, x in zip(wm_k, wm_x)}
+        if c.wm_sym and pk is None:  # TRACK NN: mirror-symmetric normalizer statistics
+            wm_b = {"in_norm": sym.rn(wm_b["in_norm"], self.sym["wm_in"]), "out_norm": sym.rn(wm_b["out_norm"], self.sym["wm_out"]),
+                    "inc_norm": sym.rn(wm_b["inc_norm"], self.sym["wm_out"])}
         env, tail = sim.step_tail(motion, env, out, k_tail)
         stats = {"r": out["r"].mean() / 0.1, **tail}
-        return {**carry, "env": env, "obs_hist": oh, "buf": buf, "pi_b": pi_b, "wm_b": wm_b,
-                "sim_steps": carry["sim_steps"] + c.num_envs}, stats  # fmt: skip
+        if pk is not None:
+            norms = {"rn_pk": {"pi_b": {f: pi_pk[f] for f in ("mean", "var")}, "wm_b": {f: wm_pk[f] for f in ("mean", "var")}, "count": pi_pk["count"]}}
+        else:
+            norms = {"pi_b": pi_b, "wm_b": wm_b}
+        if ring is not None:
+            norms["oh_ring"] = ring
+        return {**carry, "env": env, "obs_hist": oh, "buf": buf, **norms, "sim_steps": carry["sim_steps"] + c.num_envs}, stats
 
     def collect(self, consts, carry, key, n):
         """``n`` collection steps (``n`` traced: a while loop; static: the loop bound is known at compile time) and the
         summed collection statistics."""
         zero = {k: jnp.zeros((), jnp.float32) for k in STAT_KEYS}
+        if self.cfg.census:  # per-bin counts of the census (PROBE generation 9)
+            zero.update({k: jnp.zeros((consts["motion"].num_bins,), jnp.float32) for k in ("cen_occ", "cen_term", "cen_tout", "cen_rst")})
 
         def body(i, cs):  # a loop with n trips (a cond around the step would copy the replay buffer)
             cr, acc = cs
             cr, s = self.collect_step(consts, cr, jax.random.fold_in(key, i))
             return cr, jax.tree.map(lambda x, y: x + y, acc, s)
 
-        return jax.lax.fori_loop(0, n, body, (carry, zero))
+        carry, restore = rn_packed(carry)
+        carry, unring = hist_ring(carry)
+        carry, unpack = pi_packed(carry)
+        carry, acc = jax.lax.fori_loop(0, n, body, (carry, zero))
+        return restore(unring(unpack(carry))), acc
 
     # ------------------------------------------------------------------ 2. world model
     def wm_loss(self, wm, wm_b, w):
@@ -216,8 +357,9 @@ class XMimic:
             for k_, fn in (("s", ms), ("s1", ms), ("a", mir.joints), ("a_prev", mir.joints), ("xi", mir.xi)):
                 w[k_] = jnp.concatenate((fn(w[k_][:n]), w[k_][n:]))
         (loss, e_last), grads = jax.value_and_grad(self.wm_loss, has_aux=True)(carry["wm"], carry["wm_b"], w)
+        grads = self._symg("wm", grads)
         grads, _ = optim.clip_by_global_norm(grads, 1.0)
-        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, lr, betas=(0.9, 0.999))
+        wm, opt = optim.step(carry["wm"], grads, carry["opt_wm"], self.wm_mask, lr, betas=(0.9, 0.999), unit=c.wm_unit)
         m = w["mask"][:, -1]
         return {**carry, "wm": wm, "opt_wm": opt}, {"wm": loss / c.wm_window, "wm8": (e_last * m).sum() / jnp.maximum(m.sum(), 1)}
 
@@ -262,7 +404,7 @@ class XMimic:
         flat = lambda x: x.reshape((-1,) + x.shape[2:])  # noqa: E731
         Sf = tuple(flat(x) for x in S_all)
         r = mdp.reward(motion, Sf, flat(F1), flat(A), flat(Ap), w_contact=c.contact_reward).reshape(H, -1)
-        d = mdp.soft_termination(motion, Sf, flat(F1)).reshape(H, -1)
+        d = mdp.soft_termination(motion, Sf, flat(F1), rot=c.term_rot).reshape(H, -1)
         g_H = motion.goal(f_H, K)
         v_boot = nets.critic_apply(critic, critic_b, jnp.concatenate((mdp.critic_features(motion, S_H, f_H, xi_n), g_H), -1))
         alive = jnp.cumprod(1 - d, 0)
@@ -288,12 +430,13 @@ class XMimic:
         keys = jax.random.split(k_i, H)
         (loss, aux), grads = jax.value_and_grad(self.imagine, has_aux=True)(
             carry["pi"], carry["pi_b"], carry["wm"], carry["wm_b"], carry["critic"], carry["critic_b"], motion, start, o_hist0, keys)
+        grads = self._symg("pi", grads)
         grads, gn = optim.clip_by_global_norm(grads, 1.0)
         if c.pi_clip_value > 0:
             grads = jax.tree.map(lambda g: jnp.clip(g, -c.pi_clip_value, c.pi_clip_value), grads)
         finite = jnp.isfinite(gn)  # a non-finite update is skipped (BlinkMimic --no_sync)
         grads = jax.tree.map(lambda g: jnp.where(finite, g, 0.0), grads)
-        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite)
+        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite, unit=c.pi_unit)
         avg = optim.ema(carry["avg"], (pi, carry["pi_b"]), c.pi_ema, carry["avg_n"] == 0)
         # critic: GAE(lambda) targets over the imagined transitions, then epochs x minibatches of MSE regression
         sg = jax.lax.stop_gradient
@@ -331,6 +474,14 @@ class XMimic:
                 "opt_v": opt_v, "nonfinite": carry["nonfinite"] + (~finite).astype(jnp.int32)}, stats  # fmt: skip
 
     # ------------------------------------------------------------------ learning-rate schedule
+    def wm_lr(self, lr):
+        """World-model rate (TRACK SCALE). With the default 1.0 the program is the published one."""
+        return lr if self.cfg.wm_lr_mult == 1.0 else lr * self.cfg.wm_lr_mult
+
+    def critic_lr(self, lr):
+        """Critic rate (TRACK SCALE). With the default 1.0 the program is the published one."""
+        return lr if self.cfg.critic_lr_mult == 1.0 else lr * self.cfg.critic_lr_mult
+
     def lr_at(self, it):
         """Cosine schedule from lr to 3 % of it over lr_decay_iters (in practice nearly constant over 3500 iterations)."""
         c = self.cfg
@@ -389,6 +540,20 @@ class XMimic:
         # start: a snapshot of the averaged policy; every probe resets on the reference a random lead before its tile
         def burst(ep):
             kl, kr = jax.random.split(key)
+            if c.eprobe_relay:  # PROBE track: every probe goes on into the next tile of its clip (see config.py)
+                tix = jnp.asarray(self.ep_cyc)[ep["tix"]]
+                t0 = jnp.asarray(self.ep_tile)[tix]
+                cid = motion.clip_id[t0]
+                stop = jnp.minimum(t0 + c.eprobe_tile, motion.clip_end[cid])
+                fcap = jnp.minimum(stop, motion.clip_end[cid] - 1)
+                fresh = (ep["fail_f"] >= 0) | (ep["pst"]["f"] != t0) | ~ep["relay_ok"]
+                pst = {**ep["pst"], "done_eval": jnp.zeros(self.P, bool), "failed_eval": jnp.zeros(self.P, bool)}
+                pst = penv.reset_masked(motion, pst, fresh, kr, frames=t0)
+                o = penv.observe(motion, pst)
+                hist = jnp.where(fresh[:, None, None], jnp.broadcast_to(o[:, None], ep["hist"].shape), ep["hist"])
+                return {**ep, "pst": pst, "hist": hist, "fail_f": jnp.full((self.P,), -1, jnp.int32), "stop": stop, "fcap": fcap,
+                        "left": jnp.asarray(c.eprobe_tile, jnp.int32), "snap": carry["avg"], "tix": tix,
+                        "relay_ok": jnp.ones((), bool)}  # fmt: skip
             lead = jax.random.randint(kl, (), c.eprobe_lead_min, c.eprobe_lead_max + 1)
             cid = motion.clip_id[self.ep_tile]
             f0 = jnp.maximum(self.ep_tile - lead, motion.clip_start[cid])
@@ -425,7 +590,7 @@ class XMimic:
                 a = nets.pi_apply(snap_p, snap_b, h, G[j], self.ref, z=Z[j])
                 alive = ~pst["done_eval"]
                 f_now = pst["f"]
-                pst, out = penv.step_core(consts["model_p"], motion, pst, a)
+                pst, out = penv.step_core(consts["model_p"], motion, pst, a, lean=bool(c.eprobe_lean))
                 failed = alive & (out["term"] | ~jnp.isfinite(a).all(-1))
                 fail_f = jnp.where(failed, f_now, fail_f)
                 pst = {**pst, "done_eval": pst["done_eval"] | (pst["f"] >= ep["stop"]), "f": jnp.minimum(pst["f"], ep["fcap"])}
@@ -452,8 +617,8 @@ class XMimic:
             carry = self.eprobe_tick(consts, carry, it, k_e)
         carry, cstats = self.collect(consts, carry, k_c, n)
         carry = self.decay_tick(carry, it, cstats)
-        carry, wstats = self.wm_updates(carry, k_w, lr)
-        carry, pstats = self.policy_update(consts, carry, k_p, lr, pi_lr)
+        carry, wstats = self.wm_updates(carry, k_w, self.wm_lr(lr))
+        carry, pstats = self.policy_update(consts, carry, k_p, self.critic_lr(lr), pi_lr)
         stats = {"wm": wstats["wm"][-1], "wm8": wstats["wm8"][-1], **pstats, "n_coll": jnp.asarray(n, jnp.float32),
                  **cstats, "lr": lr, "pi_lr": pi_lr, "decay_at": carry["decay_at"].astype(jnp.float32),
                  "sim_steps": carry["sim_steps"], "nonfinite": carry["nonfinite"].astype(jnp.float32)}  # fmt: skip
@@ -469,6 +634,10 @@ class XMimic:
         @partial(jax.jit, donate_argnums=(1,))
         def chunk(consts, carry):
             carry, st = jax.lax.scan(partial(self.iteration, consts), carry, None, length=n_iters)
+            if self.cfg.census:  # PROBE generation 9: one row per program (sums of the per-bin counts, a fresh copy of the reset statistics)
+                env = carry["env"]
+                st = {k: (v.sum(0, keepdims=True) if k.startswith("cen_") else v) for k, v in st.items()}
+                st["cen_snap"] = flat32((env["bin_G"], env["bin_fail"], env["bin_w_avg"], env["focus_q"], env["focus_share"]))[None]
             return carry, st, flat32(carry["avg"])
 
         return chunk
@@ -483,7 +652,10 @@ class XMimic:
                 return cr, s
 
             key, k = jax.random.split(carry["key"])
-            carry, s = jax.lax.scan(body, {**carry, "key": key}, jax.random.split(k, n_steps))
-            return carry, s
+            carry, restore = rn_packed({**carry, "key": key})
+            carry, unring = hist_ring(carry)
+            carry, unpack = pi_packed(carry)
+            carry, s = jax.lax.scan(body, carry, jax.random.split(k, n_steps))
+            return restore(unring(unpack(carry))), s
 
         return warm

@@ -35,13 +35,15 @@ def load_ckpt(path):
     """(policy parameters, normalizers, metadata) of a checkpoint written by runtime.export_policy."""
     z = np.load(path)
     meta = json.loads(str(z["meta"]))
-    params = {name: [{"w": z[f"{name}.{i}.w"], "b": z[f"{name}.{i}.b"]} for i in range(sum(1 for k in z.files if k.startswith(f"{name}.") and k.endswith(".w")))]
+    params = {name: [{k.split(".", 2)[2]: z[k] for k in z.files if k.startswith(f"{name}.{i}.")}
+                     for i in range(sum(1 for k in z.files if k.startswith(f"{name}.") and k.endswith(".w")))]
               for name in ("enc", "dec")}  # fmt: skip
     bufs = {n: {k: z[f"{n}.{k}"] for k in ("mean", "var", "count")} for n in ("obs_norm", "goal_norm")}
     return params, bufs, meta
 
 
 def main(argv=None):
+    os.environ.pop("XMIMIC_KIN_SOA", None)  # a collection word of the forms: it must never change the evaluator's arithmetic
     ap = argparse.ArgumentParser()
     ap.add_argument("run_dir")
     ap.add_argument("--reps", type=int, default=4, help="replicas of every clip")
@@ -53,6 +55,7 @@ def main(argv=None):
     files = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.npz")))[:: args.every]
     assert files, args.run_dir
     cfg = json.loads(str(np.load(files[0])["meta"]))["args"]
+    nets.configure(cfg)  # TRACK NN: the run's activations
     mj, meta = load_model()
     kin = Kinematics(meta)
     feet = [meta["tracked_bodies"].index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]

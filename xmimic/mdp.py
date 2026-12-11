@@ -117,19 +117,80 @@ class MDP:
             return r, {"e_body_pos": e_pos, "e_body_ori": e_ori, "e_root_pos": e_rp, "track": r_track * CONTROL_DT}
         return r
 
-    def termination(self, motion, S, f):
+    def reward_soa(self, motion, S, f, a, a_prev):
+        """TRACK PHYSICS generation 14 (XMIMIC_KIN_SOA=1): reward() with w_contact 0 on one array per component and world.
+        The same terms in the same order (sums over 3 components left to right, means as a sum divided by the count)."""
+        p, R, v, w, q, qd = S
+        pc, vc, wc = [p[..., k] for k in range(3)], [v[..., k] for k in range(3)], [w[..., k] for k in range(3)]
+        Rc = [R[..., i, j] for i in range(3) for j in range(3)]
+        P, Rs, V, W = self.kin.forward_soa(pc, Rc, vc, wc, lambda j: q[..., j], lambda j: qd[..., j])
+        rp, rR = motion.root_p[f], motion.root_R[f]
+        rpc = [rp[..., k] for k in range(3)]
+        rRc = [rR[..., i, j] for i in range(3) for j in range(3)]
+        # dR = yaw_mat(mm3(R, tr3(rR))): only the elements (0, 0) and (1, 0) of the product are read
+        fx = Rc[0] * rRc[0] + Rc[1] * rRc[1] + Rc[2] * rRc[2]
+        fy = Rc[3] * rRc[0] + Rc[4] * rRc[1] + Rc[5] * rRc[2]
+        n = jnp.sqrt(fx * fx + fy * fy + 1e-9)
+        c, s = fx / n, fy / n
+        bpf, bRf, bvf, bwf = motion.body_p[f], motion.body_R[f], motion.body_v[f], motion.body_w[f]
+        e_pos = e_ori = e_lv = e_av = None
+        acc = lambda t, x: x if t is None else t + x  # noqa: E731
+        for t, i in enumerate(self.kin.tracked_idx):
+            d0, d1, d2 = bpf[..., t, 0] - rpc[0], bpf[..., t, 1] - rpc[1], bpf[..., t, 2] - rpc[2]
+            ref = (pc[0] + (c * d0 - s * d1), pc[1] + (s * d0 + c * d1), rpc[2] + d2)
+            e = [ref[k] - P[i][k] for k in range(3)]
+            e_pos = acc(e_pos, e[0] * e[0] + e[1] * e[1] + e[2] * e[2])
+            B = [bRf[..., t, r, k] for r in range(3) for k in range(3)]
+            rb = [c * B[k] - s * B[3 + k] for k in range(3)] + [s * B[k] + c * B[3 + k] for k in range(3)] + [B[6 + k] for k in range(3)]
+            tr = None
+            for k in range(9):
+                tr = acc(tr, rb[k] * Rs[i][k])
+            e_ori = acc(e_ori, jnp.arccos(jnp.clip((tr - 1) / 2, -1 + 1e-6, 1 - 1e-6)) ** 2)
+            ev = [bvf[..., t, k] - V[i][k] for k in range(3)]
+            e_lv = acc(e_lv, ev[0] * ev[0] + ev[1] * ev[1] + ev[2] * ev[2])
+            ew = [bwf[..., t, k] - W[i][k] for k in range(3)]
+            e_av = acc(e_av, ew[0] * ew[0] + ew[1] * ew[1] + ew[2] * ew[2])
+        nt = np.float32(len(self.kin.tracked_idx))
+        e_pos, e_ori, e_lv, e_av = e_pos / nt, e_ori / nt, e_lv / nt, e_av / nt
+        er = [rpc[k] - pc[k] for k in range(3)]
+        e_rp = er[0] * er[0] + er[1] * er[1] + er[2] * er[2]
+        tr = None
+        for k in range(9):
+            tr = acc(tr, rRc[k] * Rc[k])
+        e_ro = jnp.arccos(jnp.clip((tr - 1) / 2, -1 + 1e-6, 1 - 1e-6)) ** 2
+        r_track = (jnp.exp(-e_pos / BODY_POS_STD**2) + jnp.exp(-e_ori / BODY_ORI_STD**2) + jnp.exp(-e_lv / BODY_LINVEL_STD**2)
+                   + jnp.exp(-e_av / BODY_ANGVEL_STD**2) + 0.5 * jnp.exp(-e_rp / ROOT_POS_STD**2) + 0.5 * jnp.exp(-e_ro / ROOT_ORI_STD**2))  # fmt: skip
+        r_rate = r_lim = None
+        for j in range(self.J):
+            da = a[..., j] - a_prev[..., j]
+            r_rate = acc(r_rate, da * da)
+            r_lim = acc(r_lim, jax.nn.relu(q[..., j] - self.soft_hi[j]) + jax.nn.relu(self.soft_lo[j] - q[..., j]))
+        return (r_track + W_ACTION_RATE * r_rate + W_JOINT_LIMIT * r_lim) * CONTROL_DT
+
+    def termination(self, motion, S, f, rot=0.0):
         """Root height or tilt too far from the reference."""
         p, R = S[0], S[1]
         e_z = jnp.abs(motion.root_p[f][..., 2] - p[..., 2])
         e_tilt = jnp.abs(motion.root_R[f][..., 2, 2] - R[..., 2, 2])
-        return (e_z > TERM_HEIGHT) | (e_tilt > TERM_TILT)
+        t = (e_z > TERM_HEIGHT) | (e_tilt > TERM_TILT)
+        if not (isinstance(rot, float) and rot == 0.0):  # TRACK XSLAYOUT: training-only, the root rotation angle above rot rad
+            t = t | ((rot > 0.0) & (self.rot_cos(motion, R, f) < jnp.cos(rot)))  # rot <= 0 as a traced runtime input: the rule is off
+        return t
 
-    def soft_termination(self, motion, S, f, tz: float = 0.02, tt: float = 0.04):
+    @staticmethod
+    def rot_cos(motion, R, f):
+        """Cosine of the rotation angle between the robot's root and the reference root."""
+        return ((motion.root_R[f] * R).sum((-1, -2)) - 1.0) / 2.0
+
+    def soft_termination(self, motion, S, f, tz: float = 0.02, tt: float = 0.04, rot=0.0, tr: float = 0.04):
         """A differentiable termination probability for imagined rollouts (sigmoids around the hard thresholds)."""
         p, R = S[0], S[1]
         e_z = jnp.abs(motion.root_p[f][..., 2] - p[..., 2])
         e_tilt = jnp.abs(motion.root_R[f][..., 2, 2] - R[..., 2, 2])
-        return 1 - (1 - jax.nn.sigmoid((e_z - TERM_HEIGHT) / tz)) * (1 - jax.nn.sigmoid((e_tilt - TERM_TILT) / tt))
+        alive = (1 - jax.nn.sigmoid((e_z - TERM_HEIGHT) / tz)) * (1 - jax.nn.sigmoid((e_tilt - TERM_TILT) / tt))
+        if not (isinstance(rot, float) and rot == 0.0):  # TRACK XSLAYOUT: the same extra rule as termination(rot), in cosine units
+            alive = alive * (1 - jnp.where(rot > 0.0, jax.nn.sigmoid((jnp.cos(rot) - self.rot_cos(motion, R, f)) / tr), 0.0))
+        return 1 - alive
 
     def critic_features(self, motion, S, f, xi_n):
         """Invariant state, q_ref - q, body and root errors in the heading frame, ref orientation (6D), sim context."""

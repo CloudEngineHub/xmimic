@@ -12,6 +12,7 @@ import os
 import time
 
 import jax
+import jax.numpy as jnp
 
 from . import trainer_class
 from .config import Config
@@ -38,12 +39,28 @@ def run(cfg: Config):
     print(f"aot compile: {compile_s:.1f} s (excluded from the training clock)", flush=True)
     write_json(os.path.join(cfg.log_dir, "compile.json"), {"compile_s": compile_s})
 
+    log = None
+    if cfg.clock_prime >= 1:  # PROBE track: the run log's set-up work before the clock (it needs only the shape of the averaged policy)
+        t_p = time.time()
+        log = RunLog(xm, cfg, t_p, carry["avg"], meta)
+        if cfg.clock_prime >= 2:  # first-call work of both programs on a scratch copy of the state (the real state and its
+            # random keys are not touched): kernel loads, the first graph capture, first allocations
+            scratch = jax.tree.map(jnp.copy, carry)
+            scratch, _ = warm(consts, scratch)
+            scratch, st_p, avg_p = chunk(consts, scratch)
+            jax.block_until_ready((st_p, avg_p))
+            del scratch, st_p, avg_p
+        print(f"clock prime {cfg.clock_prime}: {time.time() - t_p:.1f} s (excluded from the training clock)", flush=True)
+        write_json(os.path.join(cfg.log_dir, "prime.json"), {"prime_s": time.time() - t_p, "clock_prime": cfg.clock_prime})
     freeze_gc()
     t0 = time.time()  # the training clock
     carry, _ = warm(consts, carry)
     jax.block_until_ready(carry)
     print(f"warm-up: {cfg.warmup_steps} collection steps {time.time() - t0:.1f} s", flush=True)
-    log = RunLog(xm, cfg, t0, carry["avg"], meta)
+    if log is None:
+        log = RunLog(xm, cfg, t0, carry["avg"], meta)
+    else:
+        log.t0, log.t_log = t0, time.time()
     state = {"carry": carry, "it": 0}
     del carry
 

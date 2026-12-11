@@ -31,6 +31,7 @@ import jax.numpy as jnp  # noqa: E402
 
 from xmimic import fast as fast_mod  # noqa: E402
 from xmimic import fast_nets as fn  # noqa: E402
+from xmimic import ffi_kernels as ffk  # noqa: E402
 from xmimic import nets, optim, rot  # noqa: E402
 from xmimic.algorithm import XMimic  # noqa: E402
 from xmimic.config import Config  # noqa: E402
@@ -215,9 +216,18 @@ def test_imagine_grads(env):
     with F32Matmuls():
         l_t, aux_t, g_t = ref_grads(env, start, oh0, keys)  # truth: the same math without bf16 roundings
         l_f, aux_f, g_f32 = fast_grads(env, start, oh0, keys)
+        tol_s, extra_s = None, ""
+        if fn.opt("ffistep") and ffk.available():
+            # The own step kernels round fp32 in another order than XLA's kernels, and the imagined chain amplifies last-bit
+            # differences. Calibration measured in the same run: the reference against itself from a start state moved by
+            # 1 ulp (the rounding floor of the chain). Without the own kernels the check keeps the plain fp32 tolerance.
+            _, aux_p, _ = ref_grads(env, {**start, "s": perturb_ulp(start["s"], seed=7, ulps=1.0)}, oh0, keys)
+            floor_s, _ = H.max_rel((aux_t["r"], aux_t["d"], aux_t["S_all"]), (aux_p["r"], aux_p["d"], aux_p["S_all"]))
+            tol_s = max(TOL["fp32"], 2 * floor_s)
+            extra_s = f"(own step kernels: the chain's rounding floor is {floor_s:.1e} = the reference from a start state moved by 1 ulp)"
     report("imagination: loss (f32 matmuls)", "fp32", abs(float(l_t) - float(l_f)) / abs(float(l_t)), "")
     cmp_tree("imagination: rewards, dones, states (f32 matmuls)", "fp32", (aux_t["r"], aux_t["d"], aux_t["S_all"]),
-             (aux_f["r"], aux_f["d"], aux_f["S_all"]))  # fmt: skip
+             (aux_f["r"], aux_f["d"], aux_f["S_all"]), tol=tol_s, extra=extra_s)  # fmt: skip
     cmp_tree("imagination: gradient (f32 matmuls)", "fp32", g_t, g_f32)
     _, _, g_r = ref_grads(env, start, oh0, keys)
     _, _, g_f = fast_grads(env, start, oh0, keys)

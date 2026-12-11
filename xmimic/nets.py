@@ -22,9 +22,33 @@ BF16 = jnp.bfloat16
 MM_OUT = jnp.float32
 
 
+# ---------------------------------------------------------------- TRACK NN options (set by configure, like MM_OUT)
+ACTS = {"elu": jax.nn.elu, "silu": jax.nn.silu, "gelu": jax.nn.gelu, "relu": jax.nn.relu, "mish": jax.nn.mish, "tanh": jnp.tanh}
+PI_ACT, WM_ACT, CRITIC_ACT = jax.nn.elu, jax.nn.silu, jax.nn.elu
+NORM_EPS = 1e-5
+
+
+def configure(cfg):
+    """Set the activations from a Config or from a checkpoint's args dict (runs without these fields keep the defaults)."""
+    global PI_ACT, WM_ACT, CRITIC_ACT
+    get = (lambda k, d: cfg.get(k, d)) if isinstance(cfg, dict) else (lambda k, d: getattr(cfg, k, d))
+    PI_ACT, WM_ACT, CRITIC_ACT = ACTS[get("pi_act", "elu")], ACTS[get("wm_act", "silu")], ACTS[get("critic_act", "elu")]
+
+
+def rms_norm(h, g):
+    """RMSNorm (arXiv 1910.07467): no mean subtraction, one row reduction, a gain and no bias."""
+    return h * jax.lax.rsqrt((h * h).mean(-1, keepdims=True) + NORM_EPS) * g
+
+
+def dyt(h, a, g, b):
+    """Dynamic Tanh (arXiv 2503.10622): g * tanh(a h) + b, elementwise, no reduction."""
+    return jnp.tanh(a * h) * g + b
+
+
 # ---------------------------------------------------------------- MLPs
-def mlp_init(key, sizes: list[int], layer_norm: bool = False):
-    """torch.nn.Linear's default init (U(+-1/sqrt(fan_in)) for weights and biases); weights stored (in, out)."""
+def mlp_init(key, sizes: list[int], layer_norm: bool = False, norm: str = "none"):
+    """torch.nn.Linear's default init (U(+-1/sqrt(fan_in)) for weights and biases); weights stored (in, out).
+    norm: ln | rms | dyt after every hidden layer, ln1 | rms1 | dyt1 after the first hidden layer only (layer_norm = ln)."""
     layers = []
     keys = jax.random.split(key, len(sizes) - 1)
     for k, (i, o) in zip(keys, zip(sizes[:-1], sizes[1:])):
@@ -33,23 +57,50 @@ def mlp_init(key, sizes: list[int], layer_norm: bool = False):
         layer = {"w": jax.random.uniform(kw, (i, o), minval=-bound, maxval=bound), "b": jax.random.uniform(kb, (o,), minval=-bound, maxval=bound)}
         layers.append(layer)
     if layer_norm:
-        for layer in layers[:-1]:
-            n = layer["b"].shape[0]
+        norm = "ln"
+    kind = norm[:-1] if norm.endswith("1") else norm
+    for layer in () if kind == "none" else (layers[:1] if norm.endswith("1") else layers[:-1]):
+        n = layer["b"].shape[0]
+        if kind == "ln":
             layer["ln_g"], layer["ln_b"] = jnp.ones(n), jnp.zeros(n)
+        elif kind == "rms":
+            layer["rms_g"] = jnp.ones(n)
+        elif kind == "dyt":
+            layer["dyt_a"], layer["dyt_g"], layer["dyt_b"] = jnp.ones(1), jnp.ones(n), jnp.zeros(n)
+        else:
+            raise ValueError(norm)
     return layers
+
+
+def mlp_pack(layers):
+    """TRACK PHYSICS generation 24: the part of mlp_apply that does not change while the weights stay (a collection loop):
+    every weight as bf16 with the zero rows and zero columns that XLA adds for its GEMM (each side to a multiple of 8).
+    Done once in front of the loop, a step then has no cast and no pad kernel of a weight. The numbers are the same."""
+    return [{**layer, "w": jnp.pad(layer["w"].astype(BF16), ((0, -layer["w"].shape[0] % 8), (0, -layer["w"].shape[1] % 8)))}
+            for layer in layers]  # fmt: skip
 
 
 def mlp_apply(layers, x, act, out_dtype=jnp.float32):
     """Linear (bf16 matmul) -> [LayerNorm] -> activation for every layer but the last."""
     h = x
     for i, layer in enumerate(layers):
-        h = jnp.dot(h.astype(BF16), layer["w"].astype(BF16), preferred_element_type=MM_OUT).astype(jnp.float32) + layer["b"]
+        w, nb = layer["w"], layer["b"].shape[0]
+        if w.shape[0] > h.shape[-1]:  # a weight of mlp_pack: its zero rows meet zero columns of the input
+            h = jnp.pad(h, [(0, 0)] * (h.ndim - 1) + [(0, w.shape[0] - h.shape[-1])])
+        h = jnp.dot(h.astype(BF16), w.astype(BF16), preferred_element_type=MM_OUT)
+        if w.shape[1] > nb:  # a weight of mlp_pack: its zero columns are cut
+            h = h[..., :nb]
+        h = h.astype(jnp.float32) + layer["b"]
         if i == len(layers) - 1:
             return h.astype(out_dtype)
         if "ln_g" in layer:
             mu = h.mean(-1, keepdims=True)
             var = ((h - mu) ** 2).mean(-1, keepdims=True)
             h = (h - mu) * jax.lax.rsqrt(var + 1e-5) * layer["ln_g"] + layer["ln_b"]
+        elif "rms_g" in layer:
+            h = rms_norm(h, layer["rms_g"])
+        elif "dyt_a" in layer:
+            h = dyt(h, layer["dyt_a"], layer["dyt_g"], layer["dyt_b"])
         h = act(h)
 
 
@@ -77,6 +128,38 @@ def rn_update(st, x, max_count: float = 2e8):
     return {"mean": jnp.where(live, mean, st["mean"]), "var": jnp.where(live, var, st["var"]), "count": jnp.where(live, tot, cnt)}
 
 
+def rn_update_fused(st, x, count=None, max_count: float = 2e8):
+    """rn_update with ONE reduction kernel (TRACK PHYSICS generation 12, XMIMIC_RN_FUSE=1): the sums of (x - c) and
+    (x - c)^2 around the running mean c in one variadic reduce. In real numbers the same batch mean and variance
+    (var = E[(x - c)^2] - (m - c)^2), so the same merge. ``count`` = a running count shared by several normalizers that
+    are always updated together (collect_step's five): then no count kernel of its own is emitted."""
+    x = x.reshape(-1, x.shape[-1]).astype(jnp.float32)
+    n = x.shape[0]
+    c = st["mean"]
+    d = x - c
+    z = np.float32(0)
+    s1, s2 = jax.lax.reduce((d, d * d), (z, z), lambda p, q: (p[0] + q[0], p[1] + q[1]), (0,))
+    delta = s1 / n
+    v = s2 / n - delta * delta
+    cnt = st["count"] if count is None else count
+    tot = cnt + n
+    mean = c + delta * n / tot
+    var = (st["var"] * cnt + v * n + delta**2 * cnt * n / tot) / tot
+    live = cnt < max_count
+    return {"mean": jnp.where(live, mean, c), "var": jnp.where(live, var, st["var"]), "count": jnp.where(live, tot, cnt)}
+
+
+def rn_update_packed(sts, xs, count, max_count: float = 2e8):
+    """rn_update_fused for several normalizers that see the same rows and share the running ``count``: the inputs side by
+    side along the feature axis, so ONE subtract kernel, ONE reduce and ONE merge for all (TRACK PHYSICS generation 20).
+    Every column sees the same sums as in rn_update_fused: bitwise equal."""
+    x = jnp.concatenate([v.reshape(-1, v.shape[-1]).astype(jnp.float32) for v in xs], -1)
+    st = {"mean": jnp.concatenate([s["mean"] for s in sts]), "var": jnp.concatenate([s["var"] for s in sts])}
+    out = rn_update_fused(st, x, count=count, max_count=max_count)
+    cut = np.cumsum([s["mean"].shape[0] for s in sts])[:-1]
+    return [{"mean": m, "var": v, "count": out["count"]} for m, v in zip(jnp.split(out["mean"], cut), jnp.split(out["var"], cut))]
+
+
 def rn_apply(st, x, eps: float = 1e-2):
     return (x - st["mean"]) / jnp.sqrt(st["var"] + eps**2)
 
@@ -91,8 +174,8 @@ def rn_std(st, eps: float = 1e-2):
 DRIFT_W = 0.625  # (n + 1) / (2 n) for n = 4 semi-implicit substeps
 
 
-def wm_init(key, in_dim: int, out_dim: int, hidden=(1024, 1024, 1024)):
-    layers = mlp_init(key, [in_dim, *hidden, out_dim], layer_norm=True)
+def wm_init(key, in_dim: int, out_dim: int, hidden=(1024, 1024, 1024), norm: str = "ln"):
+    layers = mlp_init(key, [in_dim, *hidden, out_dim], norm=norm)
     layers[-1]["w"] = jnp.zeros_like(layers[-1]["w"])
     layers[-1]["b"] = jnp.zeros_like(layers[-1]["b"])
     return {"net": layers}, {"in_norm": rn_init(in_dim), "out_norm": rn_init(out_dim), "inc_norm": rn_init(out_dim)}
@@ -134,7 +217,7 @@ def wm_integrate(S, d, dt):
 
 def wm_step(params, bufs, S, a, xi_n, dt):
     """One imagined control step: state, action and normalized sim context -> next state."""
-    y = mlp_apply(params["net"], rn_apply(bufs["in_norm"], wm_inputs(S, a, xi_n)), jax.nn.silu)
+    y = mlp_apply(params["net"], rn_apply(bufs["in_norm"], wm_inputs(S, a, xi_n)), WM_ACT)
     return wm_integrate(S, y * rn_std(bufs["out_norm"], 1e-4) + bufs["out_norm"]["mean"], dt)
 
 
@@ -148,17 +231,17 @@ def state_error(S_hat, S):
 
 # ---------------------------------------------------------------- policy
 def pi_init(key, obs_dim: int, goal_dim: int, act_dim: int, hist: int, z_dim: int = 32,
-            enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256)):  # fmt: skip
+            enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), norm: str = "none", out_gain: float = 0.01):  # fmt: skip
     ke, kd = jax.random.split(key)
-    enc = mlp_init(ke, [goal_dim, *enc_hidden, z_dim])
-    dec = mlp_init(kd, [z_dim + obs_dim * hist, *dec_hidden, act_dim])
-    dec[-1]["w"] = dec[-1]["w"] * 0.01
+    enc = mlp_init(ke, [goal_dim, *enc_hidden, z_dim], norm=norm)
+    dec = mlp_init(kd, [z_dim + obs_dim * hist, *dec_hidden, act_dim], norm=norm)
+    dec[-1]["w"] = dec[-1]["w"] * out_gain
     dec[-1]["b"] = jnp.zeros_like(dec[-1]["b"])
     return {"enc": enc, "dec": dec}, {"obs_norm": rn_init(obs_dim), "goal_norm": rn_init(goal_dim)}
 
 
 def pi_encode(params, bufs, goal):
-    return jnp.tanh(mlp_apply(params["enc"], rn_apply(bufs["goal_norm"], goal), jax.nn.elu))
+    return jnp.tanh(mlp_apply(params["enc"], rn_apply(bufs["goal_norm"], goal), PI_ACT))
 
 
 def pi_apply(params, bufs, obs_hist, goal, ref, z=None):
@@ -167,15 +250,15 @@ def pi_apply(params, bufs, obs_hist, goal, ref, z=None):
     o = rn_apply(bufs["obs_norm"], obs_hist).reshape(obs_hist.shape[:-2] + (-1,))
     if z is None:
         z = pi_encode(params, bufs, goal)
-    a = mlp_apply(params["dec"], jnp.concatenate((z, o), -1), jax.nn.elu)
+    a = mlp_apply(params["dec"], jnp.concatenate((z, o), -1), PI_ACT)
     J = a.shape[-1]
     return a + (goal[..., off : off + J] - q0) / alpha
 
 
 # ---------------------------------------------------------------- critic
-def critic_init(key, in_dim: int):
-    return {"net": mlp_init(key, [in_dim, 256, 128, 1])}, {"norm": rn_init(in_dim)}
+def critic_init(key, in_dim: int, norm: str = "none"):
+    return {"net": mlp_init(key, [in_dim, 256, 128, 1], norm=norm)}, {"norm": rn_init(in_dim)}
 
 
 def critic_apply(params, bufs, x):
-    return mlp_apply(params["net"], rn_apply(bufs["norm"], x), jax.nn.elu)[..., 0]
+    return mlp_apply(params["net"], rn_apply(bufs["norm"], x), CRITIC_ACT)[..., 0]

@@ -8,6 +8,7 @@ import gc
 import json
 import os
 import queue
+import sys
 import threading
 import time
 
@@ -61,8 +62,8 @@ def export_policy(path, avg, meta_extra, test=None):
     params, bufs = avg
     for name in ("enc", "dec"):
         for i, layer in enumerate(params[name]):
-            flat[f"{name}.{i}.w"] = np.asarray(layer["w"], np.float32)
-            flat[f"{name}.{i}.b"] = np.asarray(layer["b"], np.float32)
+            for k, v in layer.items():  # w, b and the norm leaves (TRACK NN)
+                flat[f"{name}.{i}.{k}"] = np.asarray(v, np.float32)
     for name in ("obs_norm", "goal_norm"):
         for k, v in bufs[name].items():
             flat[f"{name}.{k}"] = np.asarray(v, np.float32)
@@ -81,7 +82,7 @@ class RunLog:
     COLS = ["iteration", "wall_min", "sim_steps", "wm", "wm8", "pi", "v", "ir", "gn", "surv", "sim_r", "ep_len", "ep_ret", "term_frac",
             "it_per_s", "lr", "pi_lr", "nonfinite"]  # fmt: skip
 
-    def __init__(self, xm, cfg, t0, avg_template, args_meta, extra_cols=()):
+    def __init__(self, xm, cfg, t0, avg_template, args_meta, extra_cols=(), motion_dev=None):
         self.cfg, self.t0, self.args_meta = cfg, t0, args_meta
         self.cols = self.COLS + list(extra_cols)
         self.f = open(os.path.join(cfg.log_dir, "train_log.csv"), "a")
@@ -92,12 +93,61 @@ class RunLog:
         self.futures = []
         # the checkpoint's test vector (tools/xmimic_to_blink.py checks the converted policy against it), on the CPU
         self.cpu = jax.devices("cpu")[0]
-        kt1, _ = jax.random.split(jax.random.PRNGKey(1234))
-        oh = 0.5 * jax.random.normal(kt1, (4, cfg.hist, xm.obs_dim))
-        g = xm.motion.goal(jnp.asarray([100, 5000, 100000, 300000], jnp.int32), cfg.goal_frames)
-        self.test_in = jax.device_put((oh, g), self.cpu)
+
+        def make_test():
+            t_m = time.time()
+            def build(mo):
+                kt1, _ = jax.random.split(jax.random.PRNGKey(1234))
+                if os.environ.get("XMIMIC_LOG_BG", "0") == "3":  # TRACK LAYOUT generation 14: one program instead of about 60 eager ones
+                    try:
+                        return jax.jit(lambda m_, k_, i_: (0.5 * jax.random.normal(k_, (4, cfg.hist, xm.obs_dim)), m_.goal(i_, cfg.goal_frames)))(
+                            mo, kt1, np.asarray([100, 5000, 100000, 300000], np.int32))
+                    except Exception as e_:  # noqa: BLE001
+                        print(f"LOG_BG 3: the one-program test vector failed ({e_!r}), eager form"[:300], flush=True)
+                oh = 0.5 * jax.random.normal(kt1, (4, cfg.hist, xm.obs_dim))
+                return oh, mo.goal(jnp.asarray([100, 5000, 100000, 300000], jnp.int32), cfg.goal_frames)
+
+            if motion_dev is not None and os.environ.get("XMIMIC_LOG_BG", "0") in ("1", "2", "3"):
+                # PROBE generation 8: in the checkpoint thread these eager programs must not run on the actor card (Warp
+                # captures its CUDA graphs there: error 904 with MuJoCo Warp physics). motion_dev = (the motion copy of
+                # the policy learner's card, that card): every array of the vector is created there. Same values.
+                with jax.default_device(motion_dev[1]):
+                    oh, g = build(motion_dev[0])
+            else:
+                oh, g = build(xm.motion)
+            self.test_in = jax.device_put((oh, g), self.cpu)
+            return time.time() - t_m
+
+        # PROBE track, XMIMIC_LOG_BG=1 (machinery, same clock, same values): the test vector is about 60 small eager programs
+        # that compile at their first use (MEASURED: 1.7 to 2.0 s of host time on an L40S box). Upstream builds it on the
+        # main thread inside the training clock, between the warm-up and the first iteration, while every card idles. Only
+        # the checkpoint writer reads it, and that writer is this pool's one thread. So the same calls run there, first in
+        # its line: every checkpoint write comes after them, and the main thread goes straight on to the first iteration.
+        # XMIMIC_LOG_BG=2: while that thread traces its small programs it holds the interpreter lock in slices of 5 ms (the
+        # default switch interval), and the dispatch loop waits for it (MEASURED on H200, AWL: about 3 ms per iteration for
+        # 4 s). Level 2 sets the switch interval to 0.5 ms until the vector is built.
+        lvl = os.environ.get("XMIMIC_LOG_BG", "0")
+        if lvl in ("1", "2", "3"):
+            def make_test_bg():
+                old = sys.getswitchinterval()
+                if lvl == "2":
+                    sys.setswitchinterval(5e-4)
+                try:
+                    dt = make_test()
+                finally:
+                    sys.setswitchinterval(old)
+                print(f"LOG_BG test vector built in the checkpoint thread in {dt:.2f} s, done at "
+                      f"{time.time() - self.t0:.2f} s of the training clock", flush=True)
+            self.futures.append(self.pool.submit(make_test_bg))
+        else:
+            make_test()
         self.test_act = jax.jit(lambda avg, oh, g: nets.pi_apply(avg[0], avg[1], oh, g, xm.ref))
         self.done, self.q = {}, queue.Queue()
+        if getattr(cfg, "census", 0):  # PROBE generation 9: the maps that the census reader needs
+            mo = xm.motion
+            np.savez(os.path.join(cfg.log_dir, "census_meta.npz"), bin_clip=np.asarray(mo.bin_clip), bin_start=np.asarray(mo.bin_start),
+                     clip_start=np.asarray(mo.clip_start), clip_end=np.asarray(mo.clip_end), names=np.asarray(list(mo.names)),
+                     num_envs=cfg.num_envs)
         threading.Thread(target=self._watch, daemon=True).start()
 
     def _watch(self):
@@ -125,6 +175,10 @@ class RunLog:
         if it % c.log_every == 0 or it >= c.iterations:
             s = {k: np.concatenate([a[k] for a in self.acc]) for k in st}
             self.acc = []
+            if "cen_snap" in s:  # PROBE generation 9: the census of this log interval, written by the checkpoint thread
+                cen = {k: s[k].sum(0).astype(np.float32) for k in ("cen_occ", "cen_term", "cen_tout", "cen_rst")}
+                cen["snap"] = s["cen_snap"][-1].astype(np.float32)
+                self.futures.append(self.pool.submit(np.savez_compressed, os.path.join(c.log_dir, f"census_{it:06d}.npz"), **cen))
             ips = (it - self.it_log) / (now - self.t_log)
             self.t_log, self.it_log = now, it
             nd = float(s["n_done"].sum())
