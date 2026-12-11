@@ -95,6 +95,54 @@ XM_DEF(xm_ln_silu_bwd_c1, 1)
 XM_DEF(xm_ln_silu_bwd_c2, 2)
 XM_DEF(xm_ln_silu_bwd_c4, 4)
 XM_DEF(xm_ln_silu_bwd_c8, 8)
+// xm_rms_silu_fwd / xm_rms_silu_bwd (word ffiwm): a = bf16(silu((f32(u) + bias) * rs * gain)) with rs = rsqrt(mean((u + bias)^2) + 1e-5),
+// the tail of a world-model layer with RMSNorm in the imagined steps of the policy update (bias and gain are constants there).
+// One thread per 8 columns (tid, tid + T, ...: coalesced), one thread block per 2 rows, the row sum is a block reduction (bsum).
+// fwd writes a and rs (B). bwd reads the bf16 cotangent da, u and rs and writes dh = bf16(rs (dx - xh mean(dx xh))) with
+// xh = (u + bias) rs, dx = da silu'(xh gain) gain. The sigmoid uses the fast device forms __expf and __fdividef: with the IEEE
+// forms the pair is as slow as XLA's three kernels forward and three backward (H200: 4.9 + 6.7 us against 7.3 + 10.9 us).
+__device__ __forceinline__ float xm_sigmoid(float y) { return __fdividef(1.0f, 1.0f + __expf(-y)); }
+extern "C" __global__ void xm_rms_silu_fwd(const u16* __restrict__ u, const float* __restrict__ bd, const float* __restrict__ g,
+    u16* __restrict__ a, float* __restrict__ r, int B, int N) {
+  __shared__ float sh[2][32];
+  const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5;
+  const float invn = 1.0f / (float)N;
+  float bj[8], gj[8], h[8];
+  for (int c = 0; c < 8; ++c) { bj[c] = bd[tid + c * T]; gj[c] = g[tid + c * T]; }
+  for (int k = 0; k < 2; ++k) {
+    const int row = blockIdx.x * 2 + k;
+    if (row >= B) break;
+    const size_t base = (size_t)row * N + tid;
+    float t = 0.f;
+    for (int c = 0; c < 8; ++c) { h[c] = bf2f(u[base + c * T]) + bj[c]; t += h[c] * h[c]; }
+    const float rs = rsqrtf(bsum(t, sh[k], lane, wid, nw) * invn + 1e-5f);
+    for (int c = 0; c < 8; ++c) { const float y = h[c] * rs * gj[c]; a[base + c * T] = f2bf(y * xm_sigmoid(y)); }
+    if (tid == 0) r[row] = rs;
+  }
+}
+extern "C" __global__ void xm_rms_silu_bwd(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, int B, int N) {
+  __shared__ float sh[2][32];
+  const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5;
+  const float invn = 1.0f / (float)N;
+  float bj[8], gj[8], xh[8], dx[8];
+  for (int c = 0; c < 8; ++c) { bj[c] = bd[tid + c * T]; gj[c] = g[tid + c * T]; }
+  for (int k = 0; k < 2; ++k) {
+    const int row = blockIdx.x * 2 + k;
+    if (row >= B) break;
+    const size_t base = (size_t)row * N + tid;
+    const float rs = r[row];
+    float t = 0.f;
+    for (int c = 0; c < 8; ++c) {
+      xh[c] = (bf2f(u[base + c * T]) + bj[c]) * rs;
+      const float y = xh[c] * gj[c], s = xm_sigmoid(y);
+      dx[c] = bf2f(da[base + c * T]) * (s + y * s * (1.0f - s)) * gj[c];
+      t += dx[c] * xh[c];
+    }
+    const float m2 = bsum(t, sh[k], lane, wid, nw) * invn;
+    for (int c = 0; c < 8; ++c) dh[base + c * T] = f2bf(rs * (dx[c] - xh[c] * m2));
+  }
+}
 // out[i] = sum over the nblk thread blocks of scr[b][i] (M values per block). One lane per column (coalesced reads), each warp
 // of a thread block sums its share of the blocks, the warps' partial sums are added in a fixed order.
 extern "C" __global__ void xm_col_reduce(const float* __restrict__ scr, float* __restrict__ out, int nblk, int M) {
@@ -120,7 +168,7 @@ extern "C" __global__ void xm_stack16(const uint4* s0, const uint4* s1, const ui
 }
 )KS";
 
-struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd; };
+struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd, rfwd, rbwd; };
 static std::mutex MU;
 static std::map<CUcontext, Mod> MODS;
 static std::string PTX, PTX_STEP, ERR;
@@ -170,6 +218,9 @@ static const Mod* get_mod() {
     if (cuModuleGetFunction(&md.bwd[i], m, names[i]) != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed"; return nullptr; }
   if (cuModuleGetFunction(&md.red, m, "xm_col_reduce") != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed"; return nullptr; }
   if (cuModuleGetFunction(&md.stack, m, "xm_stack16") != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed"; return nullptr; }
+  if (cuModuleGetFunction(&md.rfwd, m, "xm_rms_silu_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.rbwd, m, "xm_rms_silu_bwd") != CUDA_SUCCESS) {
+    ERR = "xmk: cuModuleGetFunction failed (rms kernels)"; return nullptr;
+  }
   if (cuModuleGetFunction(&md.sfwd, ms, "xm_step_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.sbwd, ms, "xm_step_bwd") != CUDA_SUCCESS) {
     ERR = "xmk: cuModuleGetFunction failed (step kernels)"; return nullptr;
   }
@@ -296,5 +347,41 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepBwd, StepBwdImpl,
                                   .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
                                   .Arg<ffi::AnyBuffer>()
                                   .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+// xm_rms_silu_fwd: u (B,N) bf16, bias (N), gain (N) fp32 -> a (B,N) bf16, rs (B) fp32.  xm_rms_silu_bwd: da (B,N) bf16, u, bias, gain,
+// rs -> dh (B,N) bf16. N is a multiple of 256 (8 columns per thread, whole warps), at most 8192. da == nullptr: the forward kernel.
+static ffi::Error RmsSilu(CUstream stream, ffi::AnyBuffer* da, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, void* rs, size_t rs_count,
+                          ffi::Result<ffi::AnyBuffer> out) {
+  auto d = u.dimensions();
+  if (d.size() != 2 || d[0] < 1 || d[1] % 256 || d[1] > 8192 || u.element_type() != ffi::DataType::BF16 || !rows_of(bd, 1, (int)d[1]) ||
+      !rows_of(g, 1, (int)d[1]) || rs_count != (size_t)d[0] || out->element_count() != u.element_count() || out->element_type() != ffi::DataType::BF16 ||
+      (da != nullptr && (da->element_count() != u.element_count() || da->element_type() != ffi::DataType::BF16)))
+    return ffi::Error::InvalidArgument("xm_rms_silu: da, u and the output (B,N) bf16 with N a multiple of 256, bias and gain (N) fp32, rs (B) fp32");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  int B = (int)d[0], N = (int)d[1];
+  void *p_da = da != nullptr ? da->untyped_data() : nullptr, *p_u = u.untyped_data(), *p_bd = bd.untyped_data(), *p_g = g.untyped_data(), *p_o = out->untyped_data();
+  void* af[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B, &N};
+  void* ab[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B, &N};
+  if (cuLaunchKernel(da != nullptr ? m->rbwd : m->rfwd, (B + 1) / 2, 1, 1, N / 8, 1, 1, 0, stream, da != nullptr ? ab : af, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_rms_silu: launch failed");
+  return ffi::Error::Success();
+}
+static ffi::Error RmsSiluFwdImpl(CUstream stream, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, ffi::Result<ffi::AnyBuffer> a, ffi::Result<ffi::AnyBuffer> r) {
+  if (r->element_type() != ffi::DataType::F32) return ffi::Error::InvalidArgument("xm_rms_silu_fwd: rs must be fp32");
+  return RmsSilu(stream, nullptr, u, bd, g, r->untyped_data(), r->element_count(), a);
+}
+static ffi::Error RmsSiluBwdImpl(CUstream stream, ffi::AnyBuffer da, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, ffi::AnyBuffer r,
+                                 ffi::Result<ffi::AnyBuffer> dh) {
+  if (r.element_type() != ffi::DataType::F32) return ffi::Error::InvalidArgument("xm_rms_silu_bwd: rs must be fp32");
+  return RmsSilu(stream, &da, u, bd, g, r.untyped_data(), r.element_count(), dh);
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmRmsSiluFwd, RmsSiluFwdImpl,
+                              ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmRmsSiluBwd, RmsSiluBwdImpl,
+                              ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
 
 extern "C" const char* xmk_last_error() { return ERR.c_str(); }

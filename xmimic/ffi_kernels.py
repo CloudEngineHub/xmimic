@@ -69,11 +69,15 @@ def _load():
             jax.ffi.register_ffi_target("xm_ln_silu_bwd", jax.ffi.pycapsule(lib.XmLnSiluBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_step_fwd", jax.ffi.pycapsule(lib.XmStepFwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_step_bwd", jax.ffi.pycapsule(lib.XmStepBwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_rms_silu_fwd", jax.ffi.pycapsule(lib.XmRmsSiluFwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_rms_silu_bwd", jax.ffi.pycapsule(lib.XmRmsSiluBwd), platform="CUDA")
             MODE = "plain"
         else:
             _register_cmd_buffer("xm_ln_silu_bwd", ctypes.cast(lib.XmLnSiluBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_step_fwd", ctypes.cast(lib.XmStepFwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_step_bwd", ctypes.cast(lib.XmStepBwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_rms_silu_fwd", ctypes.cast(lib.XmRmsSiluFwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_rms_silu_bwd", ctypes.cast(lib.XmRmsSiluBwd, ctypes.c_void_p).value)
             MODE = "cmd_buffer"
         # generation 12: the same copy handler under a second name WITHOUT the command-buffer trait. XLA cannot record it
         # into a CUDA graph, so it ends the graph before it and a new one starts after it (fast_nets.cb_barrier).
@@ -130,6 +134,22 @@ def ln_silu_bwd(da, u, bd, g, lb, rows_per_block: int | None = None, cpt: int | 
     assert cpt > 0, f"xm_ln_silu_bwd does not take the width {N}"
     dh, sums, _ = jax.ffi.ffi_call("xm_ln_silu_bwd", out)(da, u, bd, g, lb, cpt=np.int32(cpt))
     return dh, sums
+
+
+def can_rms(n: int) -> bool:
+    """True when native/xmk.cpp xm_rms_silu_fwd / xm_rms_silu_bwd take a layer of width n (library loaded, 8 columns per thread)."""
+    return n % 256 == 0 and n <= 8192 and available()
+
+
+def rms_silu_fwd(u, bd, g):
+    """(a bf16 (B,N), rs fp32 (B)) of native/xmk.cpp xm_rms_silu_fwd: a = bf16(silu((f32(u) + bd) * rs * g)), rs = rsqrt(mean((u + bd)^2) + 1e-5)."""
+    out = (jax.ShapeDtypeStruct(u.shape, jnp.bfloat16), jax.ShapeDtypeStruct(u.shape[:1], jnp.float32))
+    return jax.ffi.ffi_call("xm_rms_silu_fwd", out)(u, bd, g)
+
+
+def rms_silu_bwd(da, u, bd, g, rs):
+    """dh bf16 (B,N) of native/xmk.cpp xm_rms_silu_bwd: the cotangent of u for the bf16 cotangent da of a."""
+    return jax.ffi.ffi_call("xm_rms_silu_bwd", jax.ShapeDtypeStruct(u.shape, jnp.bfloat16))(da, u, bd, g, rs)
 
 
 STEP_J, STEP_X, STEP_Y, STEP_O, STEP_F, STEP_C = 29, 76, 70, 99, 71, 509

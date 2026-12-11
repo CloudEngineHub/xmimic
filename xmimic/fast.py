@@ -290,7 +290,7 @@ class FastXMimic(XMimic):
                 a, ins = self._mlp(pi["dec"], jnp.concatenate((z, hn), -1), nets.PI_ACT, taps=tp, defer=defer)
                 a = a + gr
                 xw = jnp.concatenate((ft, (jnp.concatenate((a, xi_n), -1) - tail_m) / tail_s), -1)  # rn_apply(in_norm, wm_inputs(S, a, xi_n))
-                y, _ = self._mlp(wm["net"], xw, nets.WM_ACT)
+                y, _ = self._mlp(wm["net"], xw, nets.WM_ACT, frozen=True)  # the policy gradient needs no world-model weight gradient
                 X1, o1n, ft1 = fn.step_glue(X, y, a, rr, nz, dq0, Cst)
                 return clip((X1, ft1, jnp.concatenate((hn[:, D:], o1n), -1), a)), (X1, a, a_prev, ins if defer else None)
 
@@ -517,11 +517,26 @@ class FastXMimic(XMimic):
         c = self.cfg
         S, xi_n = pre["S0"], pre["xi_n"]
         preds, ins_all = [], []
-        for j in range(c.wm_window):
-            S, ins = self._wm_step(wm, wm_b, S, w["a"][:, j], xi_n[:, j], taps=[t[j] for t in taps], defer=True)
-            preds.append(S)
-            ins_all.append(ins)
-        ph, Rh, vh, wh, qh, qdh = tuple(jnp.stack([P[i] for P in preds], 1) for i in range(6))
+        if fn.opt("ffistep"):  # the state glue of a window step as the kernel pair of the imagined steps (fn.step_glue on the packed state)
+            J, B, D = self.J, w["a"].shape[0], self.obs_dim
+            NF = 13 + 2 * J
+            im, isd = wm_b["in_norm"]["mean"], nets.rn_std(wm_b["in_norm"])
+            Cst = fn.step_consts(nets.rn_std(wm_b["out_norm"], 1e-4), wm_b["out_norm"]["mean"], self.mdp.default_q, jnp.zeros((D,)), jnp.ones((D,)), im, isd)
+            rr, nz, dq0 = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float32).reshape(9), (B, 9)), jnp.zeros((B, D)), jnp.zeros((B, J))  # the unused observation part
+            X, ft = fn.pack_state(S), (invariant_features(S) - im[:NF]) / isd[:NF]
+            for j in range(c.wm_window):
+                xw = jnp.concatenate((ft, (jnp.concatenate((w["a"][:, j], xi_n[:, j]), -1) - im[NF:]) / isd[NF:]), -1)  # rn_apply(in_norm, wm_inputs(S, a, xi_n))
+                y, ins = self._mlp(wm["net"], xw, nets.WM_ACT, taps=[t[j] for t in taps], defer=True)
+                X, _, ft = fn.step_glue(X, y, w["a"][:, j], rr, nz, dq0, Cst)
+                preds.append(X)
+                ins_all.append(ins)
+            ph, Rh, vh, wh, qh, qdh = fn.unpack_state(jnp.stack(preds, 1))
+        else:
+            for j in range(c.wm_window):
+                S, ins = self._wm_step(wm, wm_b, S, w["a"][:, j], xi_n[:, j], taps=[t[j] for t in taps], defer=True)
+                preds.append(S)
+                ins_all.append(ins)
+            ph, Rh, vh, wh, qh, qdh = tuple(jnp.stack([P[i] for P in preds], 1) for i in range(6))
         p, R, v, wv, q, qd = pre["T"]
         Rt = pre["Rt"]
         err = jnp.concatenate((mv3(pre["Ht"], ph - p), fn.so3_log(mm3(Rt, Rh)), mv3(Rt, vh - v), mv3(Rt, wh - wv), qh - q, qdh - qd), -1)

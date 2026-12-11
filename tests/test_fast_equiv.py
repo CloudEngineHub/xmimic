@@ -93,7 +93,7 @@ def ln_ref(h, g, b, eps=1e-5):
     return (h - mu) * jax.lax.rsqrt(var + eps) * g + b
 
 
-def torch_autocast_mlp(layers, x, act, *, defer=False, taps=None, out_dtype=jnp.float32):
+def torch_autocast_mlp(layers, x, act, *, defer=False, taps=None, out_dtype=jnp.float32, frozen=False):  # frozen: the keyword of fast_nets.mlp_apply, no meaning here
     """torch.autocast(bfloat16) semantics for an MLP (BlinkMimic --amp bf16), as a precision reference: Linear = bf16 GEMM
     with fp32 accumulation, bias added in bf16, bf16 output; ELU on bf16 tensors; LayerNorm in fp32 on the upcast input.
     JAX's autodiff then runs the backward pass in these dtypes, as torch does."""

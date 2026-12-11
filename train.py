@@ -63,7 +63,9 @@ _RECIPE = ("--physics nabla --probe_physics nabla --nabla_hull 1 --nabla_defer 0
 # return from iteration 700 on, the fall statistic costs 0.01).
 _HOLD4 = ("--utd 0.25 --soft_k 2 --max_episode_steps 125 --ep_long_share 0.25 --src_share 0 --fail_lead 1 --pi_ema 0.99 "
           "--hard_slots 0.25 --hard_pi_p 0 --term_rot 1.5 --pi_gclip 2 --pi_gam 1.02")
-_LEARN = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab XMIMIC_XLA_DESC=bw"  # goaltab (TRACK LEARNER): every goal is one row of a table built at set-up
+# goaltab (TRACK LEARNER): every goal is one row of a table built at set-up. ffiwm (TRACK LEARNER): in the imagined steps the tail of every
+# hidden world-model layer, bf16(silu(rms_norm(u + bias, gain))), is one own CUDA kernel each way (the forms with the RMS norm, not mach1 / mach4).
+_LEARN = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm XMIMIC_XLA_DESC=bw"
 _COLLECT = "XMIMIC_RN_FUSE=1 XMIMIC_TAIL_LEAN=1 XMIMIC_KIN_SOA=1 XMIMIC_BIN_SAMPLER=icdf"  # the lean collection step (TRACK PHYSICS)
 _LAY = "XMIMIC_DISPATCH_THREADS=1 XMIMIC_PACK_MSGS=1 XMIMIC_STATS_RIDE=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_STATS_HOST=1"
 _MJW = "--probe_physics nabla --phys_call thin --phys_fuse 3 --phys_dense 0 --phys_cull 1"
@@ -87,8 +89,12 @@ FORMS = {
     # two cards 15.0 against 22.3 s).
     "best2": ("AL", "XMIMIC_AL_WM_TAIL=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad "
               + _COLLECT + " " + _LEARN, _RECIPE + " --prober_gpu 0 " + _HOLD4 + " --utd 0.2 --lr_decay_by 500"),
-    "best3": ("AWL", _LAY + " XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad " + _LEARN,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " --utd 0.2 --lr_decay_by 500"),
+    # TRACK LAYOUT, best3 alone (three cards have no stale gradient and the policy card is their wall): SEVEN world-model fits per iteration with
+    # the critic fit on the actor card (XMIMIC_CRIT_DEV=0: the world-model card has room for two more fits then, the actor card for the fit beside
+    # five lean steps), the model and critic rates x3, the policy gradient clip of 1, the policy rate multiplier 6 (published 4) before the ramp
+    # and the shorter weight average 0.98 (the last flags win). The same rate, return 0.823 / 0.840 at 400 / 500 against 0.750 / 0.814.
+    "best3": ("AWL", _LAY + " XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad XMIMIC_CRIT_DEV=0 " + _COLLECT + " " + _LEARN,
+              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " --utd 0.2 --lr_decay_by 500 --wm_batches 7 --wm_lr_mult 3 --critic_lr_mult 3 --pi_gclip 1 --pi_lr_mult 6 --pi_ema 0.98"),
     "mach1": ("1GPU", _LEARN, _MJW),  # without XMIMIC_LOG_BG: on one card with MuJoCo Warp its thread races the first graph capture
     "mach4": ("AWLP", _LAY + " XMIMIC_PROBER_PROC=1 XMIMIC_LOG_BG=1 " + _LEARN, _MJW),
 }
