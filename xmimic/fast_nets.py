@@ -223,6 +223,23 @@ def _rsb_bwd(res, da):
 rms_silu_bf16.defvjp(_rsb_fwd, _rsb_bwd)
 
 
+@jax.custom_vjp
+def rms_silu_fit(u, bd, g):
+    """rms_silu_bf16 for a hidden layer of the world-model FIT (word ffiwmfit): the gain ``g`` is trained, the bias ``bd`` is a
+    constant here (its gradient is the column sum of the tap's cotangent, ``deferred_grads``). The backward pass is ONE own kernel
+    that writes the bf16 cotangent of ``u`` and the gain gradient (ffi_kernels.rms_silu_bwdg). XLA: 7 kernels per layer-step."""
+    return ffk.rms_silu_fwd(u, bd, g)[0]
+
+
+def _rsf_bwd(res, da):
+    u, bd, g, rs = res
+    dh, dg = ffk.rms_silu_bwdg(da, u, bd, g, rs)
+    return dh, jnp.zeros_like(bd), dg
+
+
+rms_silu_fit.defvjp(_rsb_fwd, _rsf_bwd)
+
+
 def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=False):
     """nets.mlp_apply with bf16 GEMM outputs and the LayerNorm above. Returns (output, [bf16 input of every layer]) for
     deferred weight gradients."""
@@ -234,6 +251,13 @@ def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=F
             if taps is not None:
                 u = u + taps[i]  # bf16 zeros: its cotangent is the block's bf16 cotangent of u
             h = ln_silu_bf16(u, layer["b"], layer["ln_g"], layer["ln_b"])  # the bias gradient comes from the block
+            ins.append(xb)
+            continue
+        if ("ffiwmfit" in OPTS and defer and taps is not None and act is jax.nn.silu and "rms_g" in layer and i < len(layers) - 1 and h.ndim == 2
+                and ffk.can_rms(layer["w"].shape[-1])):  # the world-model fit: deferred weight and bias gradients, the gain gradient from the block
+            xb = h.astype(BF16)
+            u = jnp.dot(xb, sg(layer["w"]).astype(BF16), preferred_element_type=BF16) + taps[i]  # bf16 zeros: its cotangent is the block's cotangent of u
+            h = rms_silu_fit(u, sg(layer["b"]), layer["rms_g"])
             ins.append(xb)
             continue
         if (frozen and "ffiwm" in OPTS and act is jax.nn.silu and "rms_g" in layer and i < len(layers) - 1 and h.ndim == 2

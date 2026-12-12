@@ -71,6 +71,7 @@ def _load():
             jax.ffi.register_ffi_target("xm_step_bwd", jax.ffi.pycapsule(lib.XmStepBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_fwd", jax.ffi.pycapsule(lib.XmRmsSiluFwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_bwd", jax.ffi.pycapsule(lib.XmRmsSiluBwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_rms_silu_bwdg", jax.ffi.pycapsule(lib.XmRmsSiluBwdG), platform="CUDA")
             MODE = "plain"
         else:
             _register_cmd_buffer("xm_ln_silu_bwd", ctypes.cast(lib.XmLnSiluBwd, ctypes.c_void_p).value)
@@ -78,6 +79,7 @@ def _load():
             _register_cmd_buffer("xm_step_bwd", ctypes.cast(lib.XmStepBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_fwd", ctypes.cast(lib.XmRmsSiluFwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_bwd", ctypes.cast(lib.XmRmsSiluBwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_rms_silu_bwdg", ctypes.cast(lib.XmRmsSiluBwdG, ctypes.c_void_p).value)
             MODE = "cmd_buffer"
         # generation 12: the same copy handler under a second name WITHOUT the command-buffer trait. XLA cannot record it
         # into a CUDA graph, so it ends the graph before it and a new one starts after it (fast_nets.cb_barrier).
@@ -150,6 +152,14 @@ def rms_silu_fwd(u, bd, g):
 def rms_silu_bwd(da, u, bd, g, rs):
     """dh bf16 (B,N) of native/xmk.cpp xm_rms_silu_bwd: the cotangent of u for the bf16 cotangent da of a."""
     return jax.ffi.ffi_call("xm_rms_silu_bwd", jax.ShapeDtypeStruct(u.shape, jnp.bfloat16))(da, u, bd, g, rs)
+
+
+def rms_silu_bwdg(da, u, bd, g, rs):
+    """(dh bf16 (B,N), dg fp32 (N)) of native/xmk.cpp xm_rms_silu_bwdg: the cotangent of u and the gain gradient for the bf16 cotangent da of a."""
+    B, N = u.shape
+    out = (jax.ShapeDtypeStruct((B, N), jnp.bfloat16), jax.ShapeDtypeStruct((N,), jnp.float32), jax.ShapeDtypeStruct(((B + 1) // 2, N), jnp.float32))
+    dh, dg, _ = jax.ffi.ffi_call("xm_rms_silu_bwdg", out)(da, u, bd, g, rs)
+    return dh, dg
 
 
 STEP_J, STEP_X, STEP_Y, STEP_O, STEP_F, STEP_C = 29, 76, 70, 99, 71, 509

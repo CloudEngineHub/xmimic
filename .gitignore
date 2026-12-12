@@ -4,4 +4,6 @@ __pycache__/
 data/
 runs/
 assets/g1/assets/
+native/bin/
+native/xmk_step.inc
 .DS_Store

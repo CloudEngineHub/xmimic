@@ -1,5 +1,6 @@
-# The faster stack measured by the xm campaign on 2026-12-09 (Python 3.12, Linux x86_64, NVIDIA driver 580 or newer).
-# requirements.txt stays the stack behind the published results (Python 3.11, jax 0.7.2, mujoco 3.17.0, warp-lang 1.19.0).
+# Optional newer Python 3.12 stack for MuJoCo Warp runs (Linux x86_64, NVIDIA driver 580 or newer).
+# Note: NablaEngine 1.0.5 (used by --form best1..best4) uses requirements.txt via tools/fast_env.sh instead.
+# requirements.txt stays the pinned stack behind the evaluator and v1 results (Python 3.11, jax 0.7.2, mujoco 3.17.0, warp-lang 1.19.0).
 # Install: uv venv --python 3.12 && uv pip install -r requirements-fast.txt
 jax==0.12.1
 jaxlib==0.12.1

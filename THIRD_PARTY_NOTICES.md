@@ -132,5 +132,5 @@ derive from LAFAN1 and are for non-commercial use only.
 
 ## Dependencies
 
-JAX, MuJoCo, MJX, MuJoCo Warp and NVIDIA Warp (Apache-2.0), NumPy, Matplotlib and Pillow are installed from their own
-distributions under their own licenses and are not redistributed here.
+JAX, MuJoCo, MJX, MuJoCo Warp, NVIDIA Warp and NablaEngine (Apache-2.0), NumPy, Matplotlib and Pillow are installed from
+their own distributions under their own licenses and are not redistributed here.

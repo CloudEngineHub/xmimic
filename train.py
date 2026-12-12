@@ -11,10 +11,10 @@ train_log.csv and args.json go to --log_dir; evaluate them with python -m xmimic
 import os
 import sys
 
-# XLA's device description as a launch setting (TRACK LEARNER, native/xmdev.cpp). XMIMIC_XLA_DESC=<name> or a list
+# XLA's device description as a launch setting (native/xmdev.cpp). XMIMIC_XLA_DESC=<name> or a list
 # "36=9001000,37=384" of CUDA device attributes (36 memory clock kHz, 37 memory bus bits, 13 clock kHz, 38 L2 bytes).
-# XLA's fusion cost model reads these numbers. With the memory rate of an L40S ("bw") XLA fuses more on Hopper cards and
-# every XLA program is a few percent faster there, with bitwise the same numbers. Default off.
+# XLA's fusion cost model reads these numbers. With the memory bandwidth of an L40S ("bw"), XLA fuses more aggressively
+# on Hopper GPUs and every XLA program runs a few percent faster with bitwise identical numerics. Default off.
 XLA_DESCS = {"bw": {36: 9001000, 37: 384}, "bwclk": {36: 9001000, 37: 384, 13: 2520000}}
 
 
@@ -42,57 +42,42 @@ def xla_description():
     os.execve(sys.executable, list(sys.orig_argv), env)
 
 
-# THE MEASURED BEST FORMS AS ONE WORD (TRACK INTEGRATE): python train.py --form best4 [more flags]. A form word sets the layout, the
-# flags and the switches (environment words) of one form. Every other flag of the command line wins (also one in front of the word). Environment words that are set
-# already stay. best1 to best4 = the fastest forms on one to four cards (changed method: NablaEngine physics, mirror-tied policy,
-# deficit source, rates x2 with the ramp 700 to 900, and the hold recipe _HOLD4 at 3.3 collection steps per update on one card,
-# five on two and three cards, four on four cards). mach1 / mach4 = the fastest forms that keep the published
-# algorithm (machinery only). The four-card forms need CUDA MPS over the four cards (run_best.sh starts it).
-# --nabla_defs SPLIT_POST_MINB=16 (TRACK PHYSICS): NablaEngine's Newton kernel fitted to 16 worlds per SM. Bitwise the same states,
-# minus 6 percent of the physics call on H200 (1.82 -> 1.71 ms per control step of 4096 worlds), no change on L40S.
+# Named v2 presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
+# Any explicit CLI flag overrides the preset (whether placed before or after --form), and already-set env vars are kept.
+# best1..best4 = fastest v2 configurations on 1 to 4 GPUs (NablaEngine physics, custom FFI kernels, mirror-tied policy,
+# RMSNorm world model, updated reset/hold recipe, and multi-GPU layouts). mach1 / mach4 = machinery-only presets that
+# keep the exact v1 algorithm on MuJoCo Warp. Multi-GPU forms require CUDA MPS (started automatically by run_best.sh).
+# --nabla_defs SPLIT_POST_MINB=16 fits NablaEngine's Newton kernel to 16 worlds per SM (bitwise identical states).
 _RECIPE = ("--physics nabla --probe_physics nabla --nabla_hull 1 --nabla_defer 0 --enc_hidden 1024,512,256 --wm_norm rms "
            "--wm_lr_mult 2 --critic_lr_mult 2 --pi_sym 1 --lr_decay_ret 5.0 --lr_decay_by 700 --lr_decay_len 200 "
            "--src_share 0.1 --src_cap 500 --fail_lead 6 --fail_decay 0.99 --def_share 0.8 --nabla_defs SPLIT_POST_MINB=16")
-# TRACK ENGINEXM: the hold recipe of the four-card pair form (held from iteration 700 in 13 of 16 seeds, without it 1125).
-# Four collection steps per update (--utd 0.25: the hold follows the control steps per iteration). Short episodes with a quarter
-# of long ones and a sharper low-return part of the resets (cap 125, --soft_k 2). No source worlds and the published fall lead
-# (they do not help at four steps), but the fast fall statistic of _RECIPE stays (--fail_decay 0.99: the failure resets follow
-# where the policy falls NOW, which removes the last failed clips at 700 and 800). The short weight average (--pi_ema 0.99).
-# World-model windows from tilted reference frames (--hard_slots 0.25). The training-only rotation termination (--term_rot 1.5:
-# without it jumps1_subject2 fails late). The two estimator moves of TRACK OPT (--pi_gclip 2 --pi_gam 1.02: +0.02 to 0.03 of
-# return from iteration 700 on, the fall statistic costs 0.01).
+# Hold recipe for the fast v2 forms: 4 collection steps per update (--utd 0.25), short episodes with 25% long episodes
+# (cap 125, --soft_k 2), fast failure decay (--fail_decay 0.99), short policy EMA (--pi_ema 0.99), tilted-reference
+# world-model windows (--hard_slots 0.25), training-only root-rotation termination (--term_rot 1.5), and clipped/scaled
+# imagined gradients (--pi_gclip 2 --pi_gam 1.02).
 _HOLD4 = ("--utd 0.25 --soft_k 2 --max_episode_steps 125 --ep_long_share 0.25 --src_share 0 --fail_lead 1 --pi_ema 0.99 "
           "--hard_slots 0.25 --hard_pi_p 0 --term_rot 1.5 --pi_gclip 2 --pi_gam 1.02")
-# goaltab (TRACK LEARNER): every goal is one row of a table built at set-up. ffiwm (TRACK LEARNER): in the imagined steps the tail of every
-# hidden world-model layer, bf16(silu(rms_norm(u + bias, gain))), is one own CUDA kernel each way (the forms with the RMS norm, not mach1 / mach4).
+# goaltab: precomputed per-frame goal lookup table. ffiwm / ffiwmfit: fused CUDA FFI kernels for bf16(silu(rms_norm(u + b, g))) in imagination and world-model fit.
 _LEARN = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm XMIMIC_XLA_DESC=bw"
-_COLLECT = "XMIMIC_RN_FUSE=1 XMIMIC_TAIL_LEAN=1 XMIMIC_KIN_SOA=1 XMIMIC_BIN_SAMPLER=icdf"  # the lean collection step (TRACK PHYSICS)
+_LEARN_FIT = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm,ffiwmfit XMIMIC_XLA_DESC=bw"
+_COLLECT = "XMIMIC_RN_FUSE=1 XMIMIC_TAIL_LEAN=1 XMIMIC_KIN_SOA=1 XMIMIC_BIN_SAMPLER=icdf"  # lean collection step
 _LAY = "XMIMIC_DISPATCH_THREADS=1 XMIMIC_PACK_MSGS=1 XMIMIC_STATS_RIDE=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_STATS_HOST=1"
 _MJW = "--probe_physics nabla --phys_call thin --phys_fuse 3 --phys_dense 0 --phys_cull 1"
 FORMS = {
-    # One card: the hold recipe at the 3.3 collection steps of the one-card form (the last flag wins). One H200 card: held after
-    # 26 s in 7 of 7 seeds of two pods (iteration 600 or 700), the word without the recipe after 35 to 39 s (iteration 900).
-    "best1": ("1GPU", "XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 " + _COLLECT + " " + _LEARN, _RECIPE + " " + _HOLD4 + " --utd 0.3 --hard_follow 1.0"),  # TRACK-XSALGO: the model windows also follow the bins where the policy fails NOW (one-card form), which keeps the hold of iteration 600
-    # TRACK LEARNER: the pair form with persistent gradient stages (XMIMIC_PERSIST=1), a pass that dispatches its next stage
-    # while the second update still runs (XMIMIC_PAIR_AHEAD=1) and an arena of 2048 MB (the temporary block of a stage must not fit).
-    # TRACK LAYOUT: learner 2 takes its gradient at a predicted policy, theta + (theta - theta_before) (XMIMIC_PAIR_LWP=1: the
-    # second gradient of a pass is one update old without it).
+    # 1 GPU: hold recipe at 3.3 collection steps per update (--utd 0.3), with hard-frame windows following current failures.
+    "best1": ("1GPU", "XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 " + _COLLECT + " " + _LEARN, _RECIPE + " " + _HOLD4 + " --utd 0.3 --hard_follow 1.0"),
+    # 4 GPUs (AWLL pair layout: actor+prober | WM | learner 1 | learner 2) with persistent address-stable gradient stages
+    # (XMIMIC_PERSIST=1), look-ahead dispatch (XMIMIC_PAIR_AHEAD=1), 2048 MB arena, predicted-policy second gradient
+    # (XMIMIC_PAIR_LWP=1: learner 2 evaluates at theta + (theta - theta_prev)), and fused WM-fit RMSNorm+SiLU kernel (ffiwmfit).
     "best4": ("AWLL", _LAY + " XMIMIC_PAIR=1 XMIMIC_PAIR_SERIAL=1 XMIMIC_CRIT_DEV=2,3 XMIMIC_ARENA_MB=2048 XMIMIC_TOUCH=1 "
-              "XMIMIC_TOUCH_WM=1 XMIMIC_ROWS_BG=1 XMIMIC_LOG_BG=3 XMIMIC_LEAN_SIM=1 XMIMIC_PERSIST=1 XMIMIC_PAIR_AHEAD=1 XMIMIC_PAIR_LWP=1 " + _COLLECT + " " + _LEARN,
+              "XMIMIC_TOUCH_WM=1 XMIMIC_ROWS_BG=1 XMIMIC_LOG_BG=3 XMIMIC_LEAN_SIM=1 XMIMIC_PERSIST=1 XMIMIC_PAIR_AHEAD=1 XMIMIC_PAIR_LWP=1 " + _COLLECT + " " + _LEARN_FIT,
               _RECIPE + " --prober_gpu 0 " + _HOLD4),
-    # TRACK LAYOUT: two and three cards. best3 = layout AWL (actor + prober process | world model + critic | policy) with the
-    # layout set. best2 = layout AL with the last world-model update of an iteration on the learner card (XMIMIC_AL_WM_TAIL=1:
-    # actor + 4 world-model updates + prober process | 1 world-model update + policy + critic), which evens out the two cards.
-    # Both: the prober process shares the actor card (--prober_gpu 0: NablaEngine leaves room there). Both carry the hold recipe
-    # of best4 with FIVE collection steps and the rate ramp from 500 (the last flags win): the policy card bounds their period,
-    # so the fifth step costs little rate, and the hold follows the control steps (H200: three cards 10.7 against 18.4 s,
-    # two cards 15.0 against 22.3 s).
+    # 2 GPUs (AL layout): moves the last WM fit onto GPU 1 (XMIMIC_AL_WM_TAIL=1) to balance both GPUs, prober on GPU 0,
+    # 5 collection steps per update (--utd 0.2), and rate ramp from iteration 500.
     "best2": ("AL", "XMIMIC_AL_WM_TAIL=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad "
               + _COLLECT + " " + _LEARN, _RECIPE + " --prober_gpu 0 " + _HOLD4 + " --utd 0.2 --lr_decay_by 500"),
-    # TRACK LAYOUT, best3 alone (three cards have no stale gradient and the policy card is their wall): SEVEN world-model fits per iteration with
-    # the critic fit on the actor card (XMIMIC_CRIT_DEV=0: the world-model card has room for two more fits then, the actor card for the fit beside
-    # five lean steps), the model and critic rates x3, the policy gradient clip of 1, the policy rate multiplier 6 (published 4) before the ramp
-    # and the shorter weight average 0.98 (the last flags win). The same rate, return 0.823 / 0.840 at 400 / 500 against 0.750 / 0.814.
+    # 3 GPUs (AWL layout: actor+critic+prober | world model | policy): 7 WM fits per iteration with critic on GPU 0
+    # (XMIMIC_CRIT_DEV=0), 3x WM/critic rates, policy grad clip 1, policy lr mult 6, and shorter EMA 0.98.
     "best3": ("AWL", _LAY + " XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad XMIMIC_CRIT_DEV=0 " + _COLLECT + " " + _LEARN,
               _RECIPE + " --prober_gpu 0 " + _HOLD4 + " --utd 0.2 --lr_decay_by 500 --wm_batches 7 --wm_lr_mult 3 --critic_lr_mult 3 --pi_gclip 1 --pi_lr_mult 6 --pi_ema 0.98"),
     "mach1": ("1GPU", _LEARN, _MJW),  # without XMIMIC_LOG_BG: on one card with MuJoCo Warp its thread races the first graph capture

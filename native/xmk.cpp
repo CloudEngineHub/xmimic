@@ -166,9 +166,38 @@ extern "C" __global__ void xm_stack16(const uint4* s0, const uint4* s1, const ui
   if (i >= nvec) return;
   for (int s = 0; s < nsrc; ++s) out[(unsigned long long)s * nvec + i] = src[s][i];
 }
+// xm_rms_silu_bwdg (word ffiwmfit): xm_rms_silu_bwd for a layer whose gain is trained (the world-model fit).
+// It also writes the thread block's partial column sums of dy xh (dy = da silu'(xh gain): the gain gradient) into scr (nblk, N).
+extern "C" __global__ void xm_rms_silu_bwdg(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, float* __restrict__ scr, int B, int N) {
+  __shared__ float sh[2][32];
+  const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5;
+  const float invn = 1.0f / (float)N;
+  float bj[8], gj[8], xh[8], dx[8], ag[8];
+  for (int c = 0; c < 8; ++c) { bj[c] = bd[tid + c * T]; gj[c] = g[tid + c * T]; ag[c] = 0.f; }
+  for (int k = 0; k < 2; ++k) {
+    const int row = blockIdx.x * 2 + k;
+    if (row >= B) break;
+    const size_t base = (size_t)row * N + tid;
+    const float rs = r[row];
+    float t = 0.f;
+    for (int c = 0; c < 8; ++c) {
+      xh[c] = (bf2f(u[base + c * T]) + bj[c]) * rs;
+      const float y = xh[c] * gj[c], s = xm_sigmoid(y);
+      const float dy = bf2f(da[base + c * T]) * (s + y * s * (1.0f - s));
+      ag[c] += dy * xh[c];
+      dx[c] = dy * gj[c];
+      t += dx[c] * xh[c];
+    }
+    const float m2 = bsum(t, sh[k], lane, wid, nw) * invn;
+    for (int c = 0; c < 8; ++c) dh[base + c * T] = f2bf(rs * (dx[c] - xh[c] * m2));
+  }
+  float* p = scr + (size_t)blockIdx.x * N + tid;
+  for (int c = 0; c < 8; ++c) p[c * T] = ag[c];
+}
 )KS";
 
-struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd, rfwd, rbwd; };
+struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd, rfwd, rbwd, rbwdg; };
 static std::mutex MU;
 static std::map<CUcontext, Mod> MODS;
 static std::string PTX, PTX_STEP, ERR;
@@ -221,6 +250,7 @@ static const Mod* get_mod() {
   if (cuModuleGetFunction(&md.rfwd, m, "xm_rms_silu_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.rbwd, m, "xm_rms_silu_bwd") != CUDA_SUCCESS) {
     ERR = "xmk: cuModuleGetFunction failed (rms kernels)"; return nullptr;
   }
+  if (cuModuleGetFunction(&md.rbwdg, m, "xm_rms_silu_bwdg") != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed (rms bwdg)"; return nullptr; }
   if (cuModuleGetFunction(&md.sfwd, ms, "xm_step_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.sbwd, ms, "xm_step_bwd") != CUDA_SUCCESS) {
     ERR = "xmk: cuModuleGetFunction failed (step kernels)"; return nullptr;
   }
@@ -385,3 +415,29 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XmRmsSiluBwd, RmsSiluBwdImpl,
                                   .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
 
 extern "C" const char* xmk_last_error() { return ERR.c_str(); }
+
+// xm_rms_silu_bwdg: da (B,N) bf16, u, bias, gain, rs (B) -> dh (B,N) bf16, dg (N) fp32 (the gain gradient), scratch ((B + 1) / 2, N) fp32.
+static ffi::Error RmsSiluBwdGImpl(CUstream stream, ffi::AnyBuffer da, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, ffi::AnyBuffer r,
+                                  ffi::Result<ffi::AnyBuffer> dh, ffi::Result<ffi::AnyBuffer> dg, ffi::Result<ffi::AnyBuffer> scratch) {
+  auto du = u.dimensions();
+  if (du.size() != 2 || u.element_type() != ffi::DataType::BF16) return ffi::Error::InvalidArgument("xm_rms_silu_bwdg: u must be (B,N) bf16");
+  int B = (int)du[0], N = (int)du[1], nblk = (B + 1) / 2;
+  if (B < 1 || N % 256 || N > 8192 || da.element_count() != (size_t)B * N || da.element_type() != ffi::DataType::BF16 || dh->element_count() != (size_t)B * N ||
+      !rows_of(bd, 1, N) || !rows_of(g, 1, N) || !rows_of(r, B, 1) || !rows_of(*dg, 1, N) || !rows_of(*scratch, nblk, N))
+    return ffi::Error::InvalidArgument("xm_rms_silu_bwdg: da, u, dh (B,N) bf16 with N a multiple of 256, bias, gain, dg (N) fp32, rs (B) fp32, scratch ((B + 1) / 2, N) fp32");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  void *p_da = da.untyped_data(), *p_u = u.untyped_data(), *p_bd = bd.untyped_data(), *p_g = g.untyped_data(), *p_r = r.untyped_data();
+  void *p_dh = dh->untyped_data(), *p_dg = dg->untyped_data(), *p_scr = scratch->untyped_data();
+  void* a1[] = {&p_da, &p_u, &p_bd, &p_g, &p_r, &p_dh, &p_scr, &B, &N};
+  if (cuLaunchKernel(m->rbwdg, nblk, 1, 1, N / 8, 1, 1, 0, stream, a1, nullptr) != CUDA_SUCCESS) return ffi::Error::Internal("xm_rms_silu_bwdg: launch failed");
+  void* a2[] = {&p_scr, &p_dg, &nblk, &N};
+  if (cuLaunchKernel(m->red, (N + 31) / 32, 1, 1, 512, 1, 1, 0, stream, a2, nullptr) != CUDA_SUCCESS) return ffi::Error::Internal("xm_col_reduce: launch failed");
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmRmsSiluBwdG, RmsSiluBwdGImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());

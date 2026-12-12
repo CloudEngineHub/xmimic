@@ -1,17 +1,20 @@
 # XMimic
 
-**Whole-body motion tracking for the Unitree G1, trained 3.7× faster.** XMimic is BlinkMimic's world-model trainer rebuilt
-in JAX. On four H100s it reaches BlinkMimic's target in 0.86 minutes, where BlinkMimic needs 3.19 on one; on a single
-H100 it is 1.3× faster. Same task, same hyperparameters, same evaluation.
+**Whole-body motion tracking for the Unitree G1, trained in 8.4 seconds.** XMimic v2 builds on the JAX + MuJoCo Warp
+release (`v1` tag, `52 s` on 4 H100s) with faster training physics (NablaEngine), custom XLA FFI CUDA kernels, a
+mirror-tied policy, an updated reset/hold recipe, and a two-learner 4-GPU pipeline. On four H100s it reaches BlinkMimic's
+target in **8.4 seconds** (`6.2×` faster than published v1, `7.3×` faster than matched v1 on the same H100 SXM node, and
+`22.8×` faster than BlinkMimic on one GPU); on a single H100 it reaches the target in **26.4 seconds** (`5.6×` faster than
+published v1, `7.3×` faster than BlinkMimic). Same task, same 40 LAFAN1 clips, same untouched MuJoCo Warp evaluator.
 
-Paper: [XMimic and XSoma: Learning Humanoid Motion Tracking and Locomotion in Under a Minute](https://arxiv.org/pdf/2611.20452)
+Paper (v1): [XMimic and XSoma: Learning Humanoid Motion Tracking and Locomotion in Under a Minute](https://arxiv.org/pdf/2611.20452)
 (Nico Bohlinger, Jan Peters, 2026), which presents XMimic together with [XSoma](https://github.com/nico-bohlinger/xsoma), the
-same recipe for locomotion on rough terrain. Please [cite it](#citation) if you use XMimic. It replaces the first version, which covered
-XMimic alone.
+same recipe for locomotion on rough terrain. Please [cite it](#citation) if you use XMimic. For the original v1 release
+(exact BlinkMimic algorithm match), see tag `v1` or run `python train.py` without `--form`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/time_to_target_dark.png">
-  <img alt="Time to target on H100: BlinkMimic 3.19 min, InstantTrack v1.3 3.31 min, XMimic on 1, 2, 3 and 4 GPUs 2.47, 1.39, 1.09 and 0.86 min" src="figures/time_to_target.png">
+  <img alt="Time to target on H100: BlinkMimic, InstantTrack v1.3, XMimic v1, and XMimic v2 on 1 to 4 GPUs" src="figures/time_to_target.png">
 </picture>
 
 ## What XMimic is
@@ -20,40 +23,53 @@ XMimic alone.
 simulated Unitree G1. It follows SuperMimic: learn a world model of the robot, then improve the policy by backpropagating
 through rollouts imagined in that model.
 
-XMimic implements the same algorithm with BlinkMimic's hyperparameters (`PRESET[main]`, commit `d264658`). What changes
-is the machinery:
+XMimic v1 reimplemented BlinkMimic's exact algorithm (`PRESET[main]`, commit `d264658`) in compiled JAX across 1–4 GPUs.
+**XMimic v2** keeps the exact same task and untouched MuJoCo Warp evaluator, and adds both systems and method improvements
+behind `--form best1`..`best4`:
 
-- everything runs in JAX: the simulator (MuJoCo Warp through MJX), the replay buffer, the world model, the policy and the critic;
-- whole training iterations compile into single XLA programs, so the GPU never waits for Python;
-- the iteration can be split across 2 to 4 GPUs that work at the same time.
+- **NablaEngine training physics** (`--physics nabla --probe_physics nabla`) replaces MuJoCo Warp during training rollouts
+  and probe sweeps (evaluation stays in MuJoCo Warp);
+- **Custom XLA FFI CUDA kernels** fuse the imagined-step kinematics/integration tail (`ffistep`) and RMSNorm+SiLU layers
+  in both imagination (`ffiwm`) and the world-model fit (`ffiwmfit` in `best4`), paired with Hopper XLA fusion tuning
+  (`XMIMIC_XLA_DESC=bw`);
+- **Mirror-tied policy & hold recipe** (`--pi_sym 1`, smaller `1024,512,256` encoder, RMSNorm world model, 2× WM/critic LRs
+  with ramp decay, shorter episodes with fast failure decay and hard-frame WM windows);
+- **Two-learner 4-GPU pipeline (`AWLL`)** with persistent address-stable gradient stages (`XMIMIC_PERSIST=1`), look-ahead
+  dispatch, and predicted-policy second gradients (`XMIMIC_PAIR_LWP=1`).
 
-<p align="center"><img src="figures/xmimic.gif" width="720" alt="XMimic: 3.7x faster training to BlinkMimic's target, with the G1 dancing"></p>
-<p align="center"><sub>The G1 driven by an XMimic policy after 54 s of training on 4 H100s (the target checkpoint of a 4-GPU
-run of the first release), replayed in MuJoCo on a CPU.</sub></p>
+<p align="center"><img src="figures/xmimic.gif" width="720" alt="XMimic: fast motion-tracking training on the Unitree G1"></p>
+<p align="center"><sub>The G1 driven by an XMimic policy replayed in MuJoCo on a CPU.</sub></p>
 
 ## Results
 
-Time to the same target on H100 NVL GPUs. Every run trains for at least 6 minutes; every 100th checkpoint is evaluated on
-all 40 clips with 4 replicas each.
+Time to BlinkMimic's target on H100 GPUs. Every 100th checkpoint is evaluated on all 40 clips × 4 replicas in the untouched
+MuJoCo Warp evaluator (`v1`).
 
-| method | GPUs | runs | it/s | first ≥ 0.82 (min) | held ×3 (min) | speedup | GPU-min to target |
+| method | GPUs | runs | it/s | first ≥ 0.82 (s) | held ×3 (s) | speedup | GPU-min to target |
 |---|---|---|---|---|---|---|---|
-| BlinkMimic | 1 | 5 | 9.1 | 2.25 (1.94–2.51) | 3.19 (2.70–3.91) | 1.00× | 3.2 |
-| InstantTrack v1.3 | 1 | 2 | 10.2 | 1.90 (1.81–1.99) | 3.31 (2.34–4.29) | 0.96× | 3.3 |
-| XMimic · 1 GPU | 1 | 8 | 12.0 | 1.71 (1.54–1.98) | 2.47 (1.98–3.42) | 1.29× | 2.5 |
-| XMimic · 2 GPUs | 2 | 4 | 25.2 | 0.93 (0.84–1.03) | 1.39 (1.16–1.81) | 2.29× | 2.8 |
-| XMimic · 3 GPUs | 3 | 4 | 36.4 | 0.71 (0.67–0.72) | 1.09 (0.95–1.41) | 2.91× | 3.3 |
-| XMimic · 4 GPUs | 4 | 4 | 38.8 | 0.70 (0.69–0.73) | **0.86 (0.77–0.95)** | **3.70×** | 3.4 |
+| BlinkMimic | 1 | 5 | 9.1 | 135.1 (116.4–150.7) | 191.4 (162.1–234.5) | 1.00× | 3.19 |
+| InstantTrack v1.3 | 1 | 2 | 10.2 | 114.1 (108.8–119.5) | 198.8 (140.2–257.5) | 0.96× | 3.31 |
+| XMimic v1, 1 GPU | 1 | 8 | 12.0 | 102.6 (92.3–118.7) | 147.9 (118.5–205.4) | 1.29× | 2.47 |
+| XMimic v1, 4 GPUs | 4 | 4 | 38.8 | 42.1 (41.4–43.9) | 51.7 (46.4–57.0) | 3.70× | 3.45 |
+| XMimic v2, 1 GPU | 1 | 8 | 23.5 | 24.0 (23.9–24.0) | 26.4 (23.9–39.5) | 7.25× | 0.44 |
+| XMimic v2, 2 GPUs | 2 | 4 | 40.5 | 15.1 (14.4–16.8) | 19.7 (14.7–26.1) | 9.72× | 0.66 |
+| XMimic v2, 3 GPUs | 3 | 4 | 55.7 | 7.5 (7.0–8.7) | 11.4 (8.7–13.3) | 16.7× | 0.57 |
+| XMimic v2, 4 GPUs | 4 | 8 | 89.0 | 7.3 (6.8–7.9) | **8.4 (6.8–10.0)** | **22.8×** | 0.56 |
 
-Times are means over runs (range in brackets), in minutes of training with compilation excluded.
+Times are means over runs (range in brackets), in seconds of training with compilation excluded (README clock).
 
 - **The target** is BlinkMimic's: normalized evaluation return ≥ 0.82 with none of the 40 clips failing, held for three
   consecutive checkpoints ("held ×3"). "First ≥ 0.82" is the first checkpoint above 0.82, with failures allowed.
-- **On one GPU** XMimic is 1.3× faster than BlinkMimic and InstantTrack, so it also needs the fewest GPU-minutes.
-- **On four GPUs** it is 3.7× faster in wall-clock time. It uses a little more GPU time in total than BlinkMimic (3.4 vs
-  3.2 GPU-minutes): the speedup buys time, not efficiency.
-- **Same final quality.** All methods end at about the same return (0.86 to 0.87 after 6 minutes); XMimic gets there
-  sooner.
+- **On one GPU**, XMimic v2 (`best1`) reaches the target in **26.4 s** (`7.25×` faster than BlinkMimic, `5.6×` faster than
+  published v1) using only `0.44` GPU-minutes (more than `5×` less total GPU compute than v1).
+- **On four GPUs**, XMimic v2 (`best4`) reaches the target in **8.4 s** (`6.8–10.0 s`, `22.8×` faster than BlinkMimic,
+  `6.2×` faster than published v1 AWLP). Matched v1 controls re-run on the exact same H100 80 GB SXM hardware take `61.5 s`
+  (`56.6–65.7 s`, 4 GPUs) and `174.8 s` (`141.2–211.4 s`, 1 GPU) — giving `7.3×` (4 GPUs) and `6.6×` (1 GPU) same-machine
+  speedups over v1.
+- **Higher 6.2-minute end quality.** Over the full 6.2-minute training budget, `best4` reaches `0.882` return within 1 minute
+  (already above v1's 6.2-minute peak of `0.876`) and averages **`0.904`** in the last minute (peak `0.909`, `0.00` failed
+  clips, `0` dips) vs `0.873` for matched v1 4-GPU. Even 1-GPU `best1` reaches **`0.893`** in the last minute (peak `0.898`,
+  `0.00` failed clips) — `+0.020` higher than 4-GPU v1.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/learning_curves_dark.png">
@@ -61,31 +77,33 @@ Times are means over runs (range in brackets), in minutes of training with compi
 </picture>
 
 <details>
-<summary><b>Every layout</b>: how XMimic scales from 1 to 4 GPUs</summary>
+<summary><b>Every layout</b>: v1 and v2 from 1 to 4 GPUs</summary>
 
 <br>
 
-`--layout` chooses how an iteration is spread over GPUs (see [How it gets fast](#how-it-gets-fast)). The 4-GPU layout
-(AWLP) is the headline above; the plain 1-GPU trainer is the like-for-like comparison. The runs of FP1, FP and ALP train
-3500 iterations, as in the first release. No schedule depends on the number of iterations, so their times to the target
-compare directly.
+`--form best1`..`best4` select the v2 configurations; running `train.py` without `--form` runs the v1 layouts (`1GPU`,
+`FP1`, `FP`, `AL`, `ALP`, `AWL`, `AWLP`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/time_to_target_all_dark.png">
-  <img alt="Time to target of every layout" src="figures/time_to_target_all.png">
+  <img alt="Time to target of every layout (v1 and v2)" src="figures/time_to_target_all.png">
 </picture>
 
-| method | GPUs | runs | it/s | first ≥ 0.82 (min) | held ×3 (min) | speedup | GPU-min to target |
+| method | GPUs | runs | it/s | first ≥ 0.82 (s) | held ×3 (s) | speedup | GPU-min to target |
 |---|---|---|---|---|---|---|---|
-| BlinkMimic | 1 | 5 | 9.1 | 2.25 (1.94–2.51) | 3.19 (2.70–3.91) | 1.00× | 3.2 |
-| InstantTrack v1.3 | 1 | 2 | 10.2 | 1.90 (1.81–1.99) | 3.31 (2.34–4.29) | 0.96× | 3.3 |
-| XMimic, 1 GPU | 1 | 8 | 12.0 | 1.71 (1.54–1.98) | 2.47 (1.98–3.42) | 1.29× | 2.5 |
-| 1 GPU + probe process (FP1) | 1 | 4 | 11.8 | 1.83 (1.74–1.91) | 2.42 (1.93–3.04) | 1.32× | 2.4 |
-| 2 GPUs: trainer \| prober (FP) | 2 | 4 | 16.0 | 1.59 (1.58–1.60) | 2.10 (1.89–2.32) | 1.52× | 4.2 |
-| 2 GPUs: actor \| learner (AL) | 2 | 4 | 25.2 | 0.93 (0.84–1.03) | 1.39 (1.16–1.81) | 2.29× | 2.8 |
-| 3 GPUs: actor \| learner \| prober (ALP) | 3 | 2 | 25.8 | 0.90 (0.87–0.94) | 1.28 (1.00–1.56) | 2.49× | 3.8 |
-| 3 GPUs: actor \| world model \| policy (AWL) | 3 | 4 | 36.4 | 0.71 (0.67–0.72) | 1.09 (0.95–1.41) | 2.91× | 3.3 |
-| 4 GPUs: actor \| world model \| policy \| prober (AWLP) | 4 | 4 | 38.8 | 0.70 (0.69–0.73) | **0.86 (0.77–0.95)** | **3.70×** | 3.4 |
+| BlinkMimic | 1 | 5 | 9.1 | 135.1 (116.4–150.7) | 191.4 (162.1–234.5) | 1.00× | 3.19 |
+| InstantTrack v1.3 | 1 | 2 | 10.2 | 114.1 (108.8–119.5) | 198.8 (140.2–257.5) | 0.96× | 3.31 |
+| XMimic v1, 1 GPU | 1 | 8 | 12.0 | 102.6 (92.3–118.7) | 147.9 (118.5–205.4) | 1.29× | 2.47 |
+| v1, 1 GPU + probe process (FP1) | 1 | 4 | 11.8 | 109.9 (104.4–114.6) | 145.2 (115.6–182.6) | 1.32× | 2.42 |
+| v1, 2 GPUs: trainer \| prober (FP) | 2 | 4 | 16.0 | 95.5 (94.9–96.1) | 126.2 (113.3–139.1) | 1.52× | 4.21 |
+| v1, 2 GPUs: actor \| learner (AL) | 2 | 4 | 25.2 | 56.0 (50.3–61.9) | 83.6 (69.8–108.9) | 2.29× | 2.79 |
+| v1, 3 GPUs: actor \| learner \| prober (ALP) | 3 | 2 | 25.8 | 54.1 (52.0–56.3) | 76.8 (60.1–93.4) | 2.49× | 3.84 |
+| v1, 3 GPUs: actor \| world model \| policy (AWL) | 3 | 4 | 36.4 | 42.4 (40.3–43.3) | 65.7 (56.8–84.3) | 2.91× | 3.28 |
+| v1, 4 GPUs: actor \| world model \| policy \| prober (AWLP) | 4 | 4 | 38.8 | 42.1 (41.4–43.9) | 51.7 (46.4–57.0) | 3.70× | 3.45 |
+| v2, 1 GPU (best1) | 1 | 8 | 23.5 | 24.0 (23.9–24.0) | 26.4 (23.9–39.5) | 7.25× | 0.44 |
+| v2, 2 GPUs: AL + WM tail (best2) | 2 | 4 | 40.5 | 15.1 (14.4–16.8) | 19.7 (14.7–26.1) | 9.72× | 0.66 |
+| v2, 3 GPUs: AWL + 7 WM fits (best3) | 3 | 4 | 55.7 | 7.5 (7.0–8.7) | 11.4 (8.7–13.3) | 16.7× | 0.57 |
+| v2, 4 GPUs: 2-learner pair AWLL (best4) | 4 | 8 | 89.0 | 7.3 (6.8–7.9) | **8.4 (6.8–10.0)** | **22.8×** | 0.56 |
 
 </details>
 
@@ -94,159 +112,121 @@ compare directly.
 
 <br>
 
-- **Hardware.** One H100 NVL per GPU, the GPUs of a node connected by NVLink. All methods ran on the same cluster.
-- **Training budget.** A checkpoint every 100 iterations for every method, as in BlinkMimic, and at least 6 minutes of
-  training: BlinkMimic trains its 3500 iterations (6.4 minutes), InstantTrack 4000 (6.6 minutes), and XMimic stops after
-  6.2 minutes (`--iterations 100000 --max_minutes 6.2`). FP1, FP and ALP train 3500 iterations.
-- **Evaluation.** BlinkMimic's protocol: each clip is played once from its first frame per replica (4 replicas), with no
-  randomization and no noise; a clip fails when the training termination triggers. XMimic's checkpoints are scored by its
-  JAX evaluator (`python -m xmimic.evaluate`), BlinkMimic's and InstantTrack's by their own `eval_batch.py`. On the same
-  checkpoints the two evaluators agree to +0.001 in mean return.
-- **Training time.** XMimic compiles before its clock starts. BlinkMimic and InstantTrack compile and capture CUDA graphs
-  inside their training loop, so that one-time cost is subtracted from their checkpoint times
-  ([`tools/exclude_compile.py`](tools/exclude_compile.py), from their own train logs).
-- **Baselines.** BlinkMimic `d264658` (`PRESET[main]`) and InstantTrack v1.3 `9474e74` (its own preset), both unmodified,
-  on their PyTorch stack (torch 2.9, mjlab 1.6, MuJoCo Warp 3.11).
-- **Data.** Every number above is computed from the evaluation files in [`results/`](results/) by
-  [`tools/make_figures.py`](tools/make_figures.py).
+- **Hardware.** v2 runs and matched v1 controls (`xmimic_v1_*_h100`) ran on NVIDIA H100 80 GB SXM GPUs connected by NVLink
+  on the same cluster. Published v1 and baseline files (H100 NVL) remain in `results/` for direct comparison.
+- **Training budget & grid.** Checkpoints every 100 iterations (identical to BlinkMimic and v1). v2 speed cohorts run
+  0.8–1.6 minutes (`best4`–`best1`), plus full 6.2-minute runs (`xmimic_v2_4gpu_long`, `xmimic_v2_1gpu_long`) for the
+  6-minute learning curves and end-of-budget quality checks.
+- **Evaluation.** BlinkMimic's protocol: each of the 40 clips is played once from frame 0 per replica (4 replicas), friction
+  1.0, no randomization, no noise. Every v2 checkpoint is evaluated in the untouched `v1` MuJoCo Warp evaluator
+  (`python -m xmimic.evaluate <run> --reps 4 --group 25`).
+- **Training time.** XMimic compiles before its training clock starts (README clock). BlinkMimic and InstantTrack compile
+  inside their training loop; that one-time cost is subtracted via [`tools/exclude_compile.py`](tools/exclude_compile.py).
+- **Baselines.** BlinkMimic `d264658` (`PRESET[main]`) and InstantTrack v1.3 `9474e74`, unmodified.
+- **Data.** Every number and figure is generated from [`results/`](results/) by [`tools/make_figures.py`](tools/make_figures.py).
 
 </details>
 
-## How it gets fast
+## What changed in v2
 
-An iteration collects about 2.5 simulation steps of 4096 worlds, fits the world model 5 times, and updates the policy by
-backpropagating through 32 imagined steps. The work is a long chain of small GPU kernels, so most of the speed comes from
-keeping the GPU busy and running parts of the chain side by side.
-
-1. **Whole iterations as compiled programs.** On one GPU, 50 iterations run as one XLA program. Nothing returns to Python
-   in between, and checkpoints are written from a background thread.
-2. **bf16 where PyTorch uses it.** Matmul outputs are bf16, as in torch autocast, so the backward pass runs on bf16 tensor
-   cores too (policy update on an H100: 41.6 → 29.9 ms).
-3. **Fewer, larger kernels** in the learner ([`xmimic/fast.py`](xmimic/fast.py)): work that does not depend on the imagined
-   state is hoisted out of the 32-step loop, weight gradients are formed in one GEMM per layer, same-shape Muon updates
-   are batched, and cuBLAS replaces XLA's Triton GEMMs on Hopper. Each change is tested against the reference on the CPU.
-4. **Probe sweeps off the critical path.** BlinkMimic periodically replays the averaged policy on all clips to find
-   failures and focus training on them (the paper calls this the failure search; the code's flags are `--eprobe_*`). On
-   one GPU a sweep halves the training speed while it runs. XMimic can run the
-   sweeps on their own GPU, or in a second process that shares a GPU through CUDA MPS.
-5. **An iteration split across GPUs.** An actor collects data, a world-model learner fits the world model, and a policy
-   learner runs the backpropagation, all at the same time. Each works on the others' results from the previous iteration.
-6. **The host out of the way.** The actor runs in its own Python thread, collection loops get their trip count from the
-   host so that launching them never waits for the GPU, the critic fit moves to the world-model GPU, and Python's garbage
-   collector is frozen after setup. Together: 20 → 39–41 iterations per second on 4 GPUs.
-
-| `--layout` | GPUs | what each GPU does |
-|---|---|---|
-| `1GPU` (default) | 1 | everything, probe sweeps inside the loop as in BlinkMimic |
-| `FP1` | 1 | the 1-GPU trainer; probe sweeps in a second process on the same GPU (needs CUDA MPS) |
-| `FP` | 2 | trainer \| prober |
-| `AL` | 2 | actor (collection, world model) \| policy learner; probe process on GPU 1 (needs CUDA MPS) |
-| `ALP` | 3 | actor \| policy learner \| prober |
-| `AWL` | 3 | actor \| world-model learner and critic \| policy learner; probe process on GPU 1 (needs CUDA MPS) |
-| `AWLP` | 4 | actor \| world-model learner and critic \| policy learner \| prober |
-
-On 4 GPUs the actor's 2.5 physics steps (about 24 ms) and the policy update (about 23 ms) are now both on the critical path
-of a 25 ms iteration. More speed needs faster physics or collection spread over more GPUs.
-
-<details>
-<summary><b>What did not help</b></summary>
-
-<br>
-
-- Overlapping collection and learning on one GPU: XLA stream annotations crash with MuJoCo Warp's kernels or run the
-  learner 1.9× slower, and actor and learner as two processes sharing one GPU are no faster than the fused iteration.
-- Static collection loop bounds inside the 1-GPU program (3 % slower) or one program per iteration (18 % slower). Only the
-  multi-GPU actors use static bounds.
-- Other XLA flags: within 1 %, or much slower. Concurrent command-buffer scheduling helps the learners by 1–3 % but slows
-  the physics, so it is applied to the learner programs only (`--learner_xla`).
-- Two whole trainers on one GPU under CUDA MPS: 1.08× the throughput of one.
-- Smaller solver budgets are faster but change the dynamics. Other MJX graph modes, SAP broadphase and fused substeps gave
-  nothing.
-- Algorithm changes (a higher policy learning rate, larger world-model batches, a lower update-to-data ratio) were within
-  seed noise or worse, so BlinkMimic's settings stay.
-
-</details>
+1. **NablaEngine training physics (`xmimic/nabla_fast.py`, `xmimic/sim.py`).** Replaces MuJoCo Warp during collection and
+   probe sweeps (`--physics nabla --probe_physics nabla --nabla_hull 1 --nabla_defer 0 --nabla_defs SPLIT_POST_MINB=16`),
+   with cube-map start tables for plane-vs-mesh contact queries and SoA lean collection steps (`XMIMIC_RN_FUSE=1`,
+   `XMIMIC_TAIL_LEAN=1`, `XMIMIC_KIN_SOA=1`, `XMIMIC_BIN_SAMPLER=icdf`). Evaluation always runs on MuJoCo Warp.
+2. **Custom XLA FFI CUDA kernels (`native/xmk.cpp`, `native/xmdev.cpp`, `tools/gen_step_kernel.py`).** Compiles the
+   imagined-step kinematics/integration glue (`ffistep`, ~2.1× faster per step on H100) and RMSNorm+SiLU forward/backward
+   layers in imagination (`ffiwm`, ~1.23×) and world-model fit (`ffiwmfit`, +19.7% chain speedup on H100, enabled in `best4`)
+   into custom CUDA kernels registered as XLA command buffers, combined with deferred weight-gradient stacking (`stacksum`),
+   4-graph splitting (`cbsplit4`), frame-indexed goal tables (`goaltab`), and Hopper fusion tuning (`XMIMIC_XLA_DESC=bw`).
+3. **Mirror-tied policy (`xmimic/sym.py`, `--pi_sym 1`).** Projects policy parameters and gradients onto the left-right
+   mirror-equivariant subspace of the Unitree G1 so both body sides learn from every rollout.
+4. **Network & hold recipe.** Smaller motion encoder (`1024,512,256`), RMSNorm world model (`--wm_norm rms`), 2× world-model
+   and critic learning rates with early ramp decay, shorter episodes (`125` steps + 25% long, `--soft_k 2`), fast failure
+   decay (`--fail_decay 0.99`), tilted-reference world-model windows (`--hard_slots 0.25`, `--hard_follow 1.0` on 1 GPU),
+   training-only root-rotation termination (`--term_rot 1.5`), robust imagined gradient clipping (`--pi_gclip 2 --pi_gam 1.02`),
+   and shorter policy EMA (`--pi_ema 0.99`).
+5. **Multi-GPU layouts (`best2`–`best4`).**
+   - `best4` (`AWLL`, 4 GPUs): `actor + prober | world model | policy learner 1 | policy learner 2` under CUDA MPS, with
+     persistent address-stable gradient stages (`XMIMIC_PERSIST=1`), look-ahead dispatch (`XMIMIC_PAIR_AHEAD=1`), a
+     predicted-policy second gradient (`XMIMIC_PAIR_LWP=1`), and the fused world-model fit kernel (`ffiwmfit`).
+   - `best3` (`AWL`, 3 GPUs): `actor + critic + prober | world model (7 fits/iter) | policy`.
+   - `best2` (`AL`, 2 GPUs): moves the final world-model fit onto GPU 1 (`XMIMIC_AL_WM_TAIL=1`) to balance both cards.
+   - `mach1` / `mach4`: machinery-only presets that keep the exact v1 algorithm on MuJoCo Warp.
 
 ## How to run
 
-Linux with NVIDIA GPUs and CUDA 12, Python 3.11. The published numbers are from H100s.
-Warp's wheel on PyPI needs an NVIDIA driver of version 580 or newer; with an older driver, install Warp's CUDA 12 build
-(`warp_lang-1.19.0+cu12`) from [its releases](https://github.com/NVIDIA/warp/releases) instead.
+Linux with NVIDIA GPUs and CUDA 12. Warp's PyPI wheel needs an NVIDIA driver ≥ 580; on driver 570 install
+`warp_lang-1.19.0+cu12` from [NVIDIA Warp releases](https://github.com/NVIDIA/warp/releases).
+
+**1. Evaluation & v1 baseline environment (Python 3.11):**
 
 ```bash
 pip install -r requirements.txt
-bash tools/download_data.sh        # 40 G1 LAFAN1 clips and the G1 meshes, checked against tools/data_sha256.txt
+bash tools/download_data.sh        # 40 G1 LAFAN1 clips and G1 meshes, verified against tools/data_sha256.txt
 ```
 
-Train and evaluate on one GPU (about 5 minutes of training on an H100):
+**2. v2 fast training environment (Python 3.12 + NablaEngine 1.0.5 + nvcc 12.8):**
+
+```bash
+. tools/fast_env.sh                               # builds once under ~/.xm_fast and exports PY_TRAIN
+bash run_best.sh best1 runs/b1_warm 0 0.5         # warm up compilation caches once
+bash run_best.sh best1 runs/b1 0 1.6              # 1 GPU: train with v2, evaluate in MuJoCo Warp
+bash run_best.sh best4 runs/b4_warm 0 0.5         # warm up 4-GPU pair layout
+bash run_best.sh best4 runs/b4 0 0.8              # 4 GPUs (manages local CUDA MPS automatically)
+bash run_best.sh best3 runs/b3 0 1.0              # 3 GPUs (best2: 2 GPUs)
+```
+
+`run_best.sh` builds `native/bin/libxmk.so` and `native/bin/libxmdev.so` automatically if missing, launches a local CUDA
+MPS daemon in `$TMPDIR` for multi-GPU forms, trains in `$PY_TRAIN`, and evaluates every checkpoint in the pinned Python 3.11
+MuJoCo Warp environment (`--reps 4 --group 25`). On GPUs with < 60 GB VRAM, it automatically sets
+`XMIMIC_TRAINER_MEM_FRACTION=0.5`.
+
+**To reproduce v1 (exact BlinkMimic algorithm):** run `python train.py` without `--form` (or check out tag `v1`):
 
 ```bash
 python train.py --log_dir runs/1gpu
-python -m xmimic.evaluate runs/1gpu    # writes runs/1gpu/eval_jax_r4.csv and prints the time to target
-```
-
-The 4-GPU layout:
-
-```bash
 python train.py --layout AWLP --log_dir runs/awlp
+python -m xmimic.evaluate runs/awlp
 ```
 
-`FP1`, `AL` and `AWL` share a GPU between two processes; start CUDA MPS first:
+Other tools and verification scripts:
 
 ```bash
-nvidia-cuda-mps-control -d
-python train.py --layout AWL --log_dir runs/awl
-echo quit | nvidia-cuda-mps-control
-```
-
-The defaults are the published configuration; [`xmimic/config.py`](xmimic/config.py) lists every option. `train.py` sets
-`XLA_FLAGS=--xla_gpu_enable_triton_gemm=false`, 90 % GPU memory preallocation and a persistent compilation cache in
-`~/.cache/xmimic/jax` unless you set them yourself (`JAX_COMPILATION_CACHE_DIR` moves the cache). The programs of a
-configuration compile in parallel threads before the training clock starts, which takes about 2 to 3 minutes the first
-time; later runs load them from the cache in about 20 seconds.
-
-Other tools:
-
-```bash
-python tools/make_figures.py                     # the figures and tables above, from results/
-JAX_PLATFORMS=cpu python tests/test_fast_equiv.py  # fast learner vs reference, on the CPU (a few minutes)
-python tools/rollout_cpu.py runs/awlp/ckpt_002000.npz --out rollout.npz   # play a policy on the CPU
-python tools/render_gif.py rollout.npz           # the GIF above
+python tools/make_figures.py                     # regenerate README figures and tables from results/
+JAX_PLATFORMS=cpu python tests/test_fast_equiv.py  # fast learner vs reference (CPU)
+$PY_TRAIN tools/gen_step_kernel.py --check       # verify generated FFI step kernel
+$PY_TRAIN tools/step_check.py                    # verify & time step FFI kernel (GPU)
+$PY_TRAIN tools/rms_check.py                     # verify & time RMSNorm+SiLU FFI kernel (GPU)
+$PY_TRAIN tools/rmsfit_check.py                  # verify & time world-model fit FFI kernel (GPU)
+python tools/rollout_cpu.py runs/b4/ckpt_002000.npz --out rollout.npz
+python tools/render_gif.py rollout.npz
 ```
 
 ## Faithfulness and caveats
 
-- **Same algorithm.** In a side-by-side check, XMimic's training statistics (world-model loss, imagined survival,
-  simulated return, episode length) were close to BlinkMimic's at every logged iteration, and both reach the same final
-  evaluation return.
-- **Multi-GPU staleness.** In the actor-learner layouts the actor collects with a policy one iteration old, and the policy
-  learner imagines with a world model one iteration old (AWL and AWLP: two). InstantTrack v1.3 uses the same one-iteration
-  staleness on one GPU. With the critic on the world-model GPU, the critic is one more iteration old.
-- **Constraint budget.** XMimic simulates with 256 constraint rows per world instead of BlinkMimic's 500 (7 % faster per
-  physics step). In most runs a training world exceeds 256 a few times (about 6 events in 3500 iterations) and loses the
-  extra rows for that step. Evaluation uses 500.
-- **Fewer probe sweeps.** In the multi-GPU layouts a sweep runs beside training and spans more iterations than
-  BlinkMimic's in-loop sweep (about 30). A sweep that falls due while one runs is skipped, so the 4-GPU layout sweeps
-  once every 250 iterations, AL every 255 and AWL every 380, against every 125 in BlinkMimic (and in FP, FP1 and ALP).
-  It still reaches the target first.
-- **bf16.** The fast learner rounds to bf16 in different places than the reference. Its gradients stay within the
-  reference's own bf16 error and the error of torch autocast ([`tests/test_fast_equiv.py`](tests/test_fast_equiv.py)).
-- **Noise.** The held ×3 time of a single run can lie up to about a minute from the mean of its method, because it
-  depends on when the last hard clips stop failing. Compare means. InstantTrack and ALP have only 2 runs. Throughput
-  (it/s) is close to deterministic.
-- **Hardware.** All numbers are from H100s. The kernel-level gains target Hopper GPUs and may be smaller on others.
+- **Training vs evaluation physics (v2).** v2 trains with NablaEngine 1.0.5 and training-only `--term_rot 1.5`, whereas
+  every reported evaluation score is measured in the untouched `v1` MuJoCo Warp evaluator with the published termination
+  rule and 500 constraint rows.
+- **Exact algorithm match (v1).** Running `train.py` without `--form` (or tag `v1`) reproduces BlinkMimic's exact algorithm
+  and hyperparameters on MuJoCo Warp.
+- **Warm compilation cache.** The first run of any form compiles NablaEngine, Warp, NVRTC, and XLA programs; run a short
+  warm-up once before timing.
+- **Seed variance.** Single-run held ×3 times vary with the last hard acrobatic clips; compare multi-seed means.
+- **Hardware.** Headline numbers are from H100 GPUs; custom FFI and XLA fusion gains target Hopper/Ada GPUs.
 
 ## Repository
 
 ```
-train.py                 entry point (--layout, all options in xmimic/config.py)
-xmimic/                  the trainer: simulator, task, networks, the reference iteration (algorithm.py),
-                         the fast learner (fast.py), the layouts (single_gpu.py, multi_gpu.py), the evaluator
-assets/g1/               the G1 scene and metadata, exported from BlinkMimic's mjlab scene (meshes are downloaded)
+train.py                 entry point (--form best1..best4 / mach1 / mach4, or v1 --layout)
+run_best.sh              end-to-end v2 launcher (builds FFI kernels, manages local MPS, trains & evaluates)
+native/                  custom CUDA XLA FFI kernels (xmk.cpp, xmdev.cpp, build_xmk.sh)
+xmimic/                  trainer, NablaEngine & MuJoCo Warp sim, symmetry (sym.py), FFI bindings, fast learner,
+                         multi-GPU layouts, evaluator
+assets/g1/               G1 scene and metadata (meshes downloaded via tools/download_data.sh)
 results/                 per-run evaluation files behind every number and figure
-figures/                 figures and the GIF
-tools/                   data download, figures, compile-time exclusion, CPU rollout, GIF, BlinkMimic interop
-tests/                   CPU equivalence tests of the fast learner
+figures/                 light & dark figures and the GIF
+tools/                   fast_env.sh, data download, figures, FFI kernel generator & checks, rollout, GIF
+tests/                   equivalence tests of the fast learner
 ```
 
 ## Acknowledgements
@@ -261,7 +241,8 @@ XMimic stands on other people's work:
 - **SuperMimic** (Liao et al., arXiv:2610.28480) for the method. XMimic is an independent work, not affiliated with or
   endorsed by the SuperMimic authors.
 - **InstantMimic** (Choi, Leem, Won, arXiv:2609.09821) for the idea of a training loop that lives on the GPU.
-- [MuJoCo](https://mujoco.org), [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp),
+- **[NablaEngine](https://github.com/sailab-ai/NablaEngine)** (Apache-2.0) for fast GPU rigid-body physics in v2, alongside
+  [MuJoCo](https://mujoco.org), [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp),
   [NVIDIA Warp](https://github.com/NVIDIA/warp), [JAX](https://github.com/jax-ml/jax) and
   [mjlab](https://github.com/mujocolab/mjlab).
 - **Data.** LAFAN1 motions by Ubisoft La Forge (Harvey et al., SIGGRAPH 2020; CC BY-NC-ND 4.0) and the Unitree G1
