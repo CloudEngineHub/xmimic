@@ -104,11 +104,32 @@ def robot_frames(rec, start, seconds, fq):
 
 
 def text_panel(summ):
-    """The left panel: title, the speedup, and the two times behind it (all from results/)."""
+    """The left panel: title, the speedup, and the times behind it (all from results/)."""
     img = Image.new("RGB", (W - PANEL, H), BG)
     d = ImageDraw.Draw(img)
     x = 40
-    held_x, held_b = np.mean(summ["xmimic_awlp"]["held"]), np.mean(summ["blinkmimic"]["held"])
+    has_v2 = "xmimic_v2_4gpu" in summ
+    held_b = float(np.mean(summ["blinkmimic"]["held"]))
+    if has_v2:
+        held_4 = float(np.mean(summ["xmimic_v2_4gpu"]["held"]))
+        held_1 = float(np.mean(summ["xmimic_v2_1gpu"]["held"]))
+        d.text((x, 40), "XMimic v2", font=font(48, bold=True), fill=INK)
+        d.text((x - 6, 96), f"{held_b / held_4:.1f}×", font=font(148, bold=True), fill=TEAL)
+        d.text((x, 264), "faster training to", font=font(32), fill=INK)
+        d.text((x, 303), "BlinkMimic's target", font=font(32), fill=INK)
+        rows = [
+            (f"{held_4 * 60:.1f} s", TEAL, "XMimic v2, 4 H100s"),
+            (f"{held_1 * 60:.1f} s", TEAL, "XMimic v2, 1 H100"),
+            (f"{held_b:.2f} min", GRAY, "BlinkMimic, 1 H100"),
+        ]
+        num, small = font(38, bold=True), font(24)
+        off = int(max(d.textlength(r[0], font=num) for r in rows)) + 16
+        for j, (val, col, lbl) in enumerate(rows):
+            y = 370 + 50 * j
+            d.text((x, y), val, font=num, fill=col)
+            d.text((x + off, y + 10), lbl, font=small, fill=INK)
+        return img
+    held_x = float(np.mean(summ["xmimic_awlp"]["held"]))
     d.text((x, 46), "XMimic", font=font(48, bold=True), fill=INK)
     d.text((x - 6, 104), f"{held_b / held_x:.1f}×", font=font(156, bold=True), fill=TEAL)
     d.text((x, 278), "faster training to", font=font(34), fill=INK)

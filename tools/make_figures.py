@@ -217,6 +217,31 @@ def bars(res, summ, keys, labels, name, theme, title, subtitle, left_in=2.1, has
                 color=t["ink2"], fontsize=11, clip_on=False)
     ax.text(x_mean, -0.85, "mean", transform=col, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
     ax.text(x_speed, -0.85, "speedup", transform=col, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
+    # Seconds-scale zoom inset for the sub-minute v2 rows in the open lower-right quadrant (main chart only)
+    v2_keys = [k for k in keys if k.startswith("xmimic_v2_")]
+    if has_v2 and name == "time_to_target" and len(v2_keys) >= 2:
+        inset = ax.inset_axes([0.33, 0.13, 0.64, 0.42])
+        inset.set_facecolor(t["surface"])
+        for spn in inset.spines.values():
+            spn.set_color(t["grid"])
+            spn.set_linewidth(1.0)
+        inset.spines["top"].set_visible(False)
+        inset.spines["right"].set_visible(False)
+        v2_max_s = max(max(summ[k]["held"]) for k in v2_keys) * 60.0
+        inset_top = float(np.ceil((v2_max_s + 4.0) / 10.0) * 10.0)
+        inset.set_xlim(0, inset_top)
+        inset.set_ylim(len(v2_keys) - 0.55, -0.55)
+        inset.grid(axis="x", color=t["grid"], lw=0.8)
+        inset.set_axisbelow(True)
+        fig.canvas.draw()
+        for j, k in enumerate(v2_keys):
+            secs = [x * 60.0 for x in summ[k]["held"]]
+            rounded_bar(inset, j, float(np.mean(secs)), 0.54, color_of(k, t, has_v2=True), radius_px=3.0)
+            inset.scatter(secs, [j] * len(secs), s=24, facecolor=t["surface"], edgecolors=t["ink"], linewidths=1.1, zorder=3)
+        inset.set_yticks(range(len(v2_keys)), [f"{res[k]['gpus']} GPU" + ("s" if res[k]["gpus"] > 1 else "") for k in v2_keys],
+                         color=t["ink2"], fontsize=8.8)
+        inset.tick_params(axis="both", length=0, colors=t["ink2"], labelsize=8.8)
+        inset.set_title("zoom: XMimic v2 (seconds)", loc="left", color=t["muted"], fontsize=9.0, pad=5)
     ax.set_yticks(range(n), [labels[k] for k in keys], color=t["ink"], fontsize=11.5)
     ax.tick_params(axis="y", pad=8)
     ax.set_xlabel("training time to the target (minutes, compilation excluded)", color=t["ink2"], fontsize=10.5)
@@ -226,50 +251,68 @@ def bars(res, summ, keys, labels, name, theme, title, subtitle, left_in=2.1, has
 
 
 def curves(res, keys, labels, name, theme, has_v2=False, out_dir=FIGURES):
-    """Evaluation return and failed clips against training time: mean over runs, band = min..max over runs."""
+    """Evaluation return (first 60 s & full 6 min) and failed clips (first 60 s): mean over runs, band = min..max."""
     t = setup(theme)
-    fig = plt.figure(figsize=(9.0, 4.2), facecolor=t["surface"])
-    axr = fig.add_axes([0.075, 0.14, 0.50, 0.62])
-    axf = fig.add_axes([0.665, 0.14, 0.315, 0.62])
-    tmax = float(np.floor(min(r[-1][1] for k in keys for r in res[k]["runs"])))  # whole minutes that every run covers
-    grid = np.linspace(0, tmax, 600)
-    for k in keys:  # baselines first, XMimic on top
+    fig, axes = plt.subplots(1, 3, figsize=(12.2, 4.1), facecolor=t["surface"])
+    ax60, axr, axf = axes
+    tmax = float(np.floor(min(r[-1][1] for k in keys for r in res[k]["runs"])))
+    grid_full = np.unique(np.concatenate([np.linspace(0, 1.0, 200), np.linspace(1.0, tmax, 400)]))
+    grid_60s = np.linspace(0, 60.0, 240)
+    for k in keys:  # baselines first, XMimic v1 next, XMimic v2 on top
         col = color_of(k, t, has_v2=has_v2)
         runs = res[k]["runs"]
-        t_end = min(r[-1][1] for r in runs)  # average only where every run has data
-        g = grid[grid <= t_end]
-        for ax, j in ((axr, 2), (axf, 3)):
+        t_end = min(r[-1][1] for r in runs)
+        g_full = grid_full[grid_full <= t_end]
+        g_60 = grid_60s[grid_60s <= t_end * 60.0]
+
+        def plot_panel(ax, g, scale_t, col_idx, lbl=None):
             c = []
             for r in runs:
-                tt, vv = np.array([x[1] for x in r]), np.array([x[j] for x in r])
-                c.append(np.where(g >= tt[0], np.interp(g, tt, vv), np.nan))
+                tt = np.array([0.0] + [x[1] * scale_t for x in r])
+                vv = np.array([(40.0 if col_idx == 3 else 0.0)] + [x[col_idx] for x in r])
+                c.append(np.interp(g, tt, vv))
             c = np.array(c)
-            with np.errstate(all="ignore"), warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)  # grid points before a method's first evaluation
-                mean, lo, hi = np.nanmean(c, 0), np.nanmin(c, 0), np.nanmax(c, 0)
+            mean, lo, hi = np.mean(c, 0), np.min(c, 0), np.max(c, 0)
             ax.fill_between(g, lo, hi, color=col, alpha=0.14, lw=0, zorder=2)
-            ax.plot(g, mean, color=col, lw=2.0, solid_capstyle="round", solid_joinstyle="round", zorder=3,
-                    label=labels[k] if ax is axr else None)
-    for ax in (axr, axf):
+            ax.plot(g, mean, color=col, lw=2.1, solid_capstyle="round", solid_joinstyle="round", zorder=3, label=lbl)
+
+        plot_panel(ax60, g_60, 60.0, 2, lbl=labels[k])
+        plot_panel(axr, g_full, 1.0, 2)
+        plot_panel(axf, g_60, 60.0, 3)
+
+    for ax in axes:
         style_axes(ax, t, grid_axis="both")
-        ax.set_xlim(0, tmax)
-        ax.set_xlabel("training time (minutes)", color=t["ink2"], fontsize=10.5)
-    axr.set_ylim(0, 0.9)
-    axr.axhline(TARGET, color=t["muted"], lw=1.0, zorder=1)
-    axr.text(tmax * 0.995, TARGET - 0.015, f"target {TARGET}", ha="right", va="top", color=t["ink2"], fontsize=9.5)
-    axf.set_ylim(-0.6, 40.6)
+    ax60.set_xlim(0, 60)
+    ax60.set_xticks([0, 15, 30, 45, 60])
+    ax60.set_ylim(0, 0.93)
+    ax60.axhline(TARGET, color=t["muted"], lw=1.0, ls=(0, (4, 3)), zorder=1)
+    ax60.text(59.2, TARGET - 0.02, f"target {TARGET}", ha="right", va="top", color=t["ink2"], fontsize=9.0)
+    ax60.set_title("Evaluation return (first 60 s)", loc="left", color=t["ink"], fontsize=11.5, pad=8)
+    ax60.set_xlabel("training time (seconds)", color=t["ink2"], fontsize=10)
+
+    axr.set_xlim(0, tmax)
+    axr.set_ylim(0, 0.93)
+    axr.axhline(TARGET, color=t["muted"], lw=1.0, ls=(0, (4, 3)), zorder=1)
+    axr.text(tmax * 0.99, TARGET - 0.02, f"target {TARGET}", ha="right", va="top", color=t["ink2"], fontsize=9.0)
+    axr.set_title(f"Evaluation return (full {tmax:.0f} min)", loc="left", color=t["ink"], fontsize=11.5, pad=8)
+    axr.set_xlabel("training time (minutes)", color=t["ink2"], fontsize=10)
+
+    axf.set_xlim(0, 60)
+    axf.set_xticks([0, 15, 30, 45, 60])
+    axf.set_ylim(-0.8, 40.8)
     axf.set_yticks([0, 10, 20, 30, 40])
-    axr.set_title("Evaluation return (normalized)", loc="left", color=t["ink"], fontsize=11.5, pad=8)
-    axf.set_title("Failed clips (of 40)", loc="left", color=t["ink"], fontsize=11.5, pad=8)
-    handles, labs = axr.get_legend_handles_labels()
+    axf.set_title("Failed clips (first 60 s)", loc="left", color=t["ink"], fontsize=11.5, pad=8)
+    axf.set_xlabel("training time (seconds)", color=t["ink2"], fontsize=10)
+
+    handles, labs = ax60.get_legend_handles_labels()
     want = [labels[k] for k in keys]
     hl = sorted(zip(handles, labs), key=lambda x: want.index(x[1]))
-    axr.legend([h for h, _ in hl], [lb for _, lb in hl], frameon=False, fontsize=9.5, labelcolor=t["ink"], loc="lower right",
-               handlelength=1.6, borderaxespad=0.3)
-    fig.text(0.012, 0.945, "Learning curves on H100", ha="left", va="center", color=t["ink"], fontsize=13.5,
-             fontweight="bold")
-    fig.text(0.012, 0.890, "every checkpoint evaluated on all 40 clips × 4 replicas; line = mean over runs, band = min to max",
-             ha="left", va="center", color=t["ink2"], fontsize=10.5)
+    fig.legend([h for h, _ in hl], [lb for _, lb in hl], loc="lower center", ncol=len(hl), frameon=False, fontsize=9.5,
+               labelcolor=t["ink"], bbox_to_anchor=(0.5, 0.0), columnspacing=1.5, handlelength=1.6)
+    fig.text(0.008, 0.962, "Learning curves on H100", ha="left", va="center", color=t["ink"], fontsize=13.5, fontweight="bold")
+    fig.text(0.008, 0.902, "every checkpoint evaluated on all 40 clips × 4 replicas; line = mean over runs, band = min to max",
+             ha="left", va="center", color=t["ink2"], fontsize=10)
+    fig.tight_layout(rect=(0, 0.08, 1, 0.86), w_pad=2.2)
     save(fig, name, theme, t, out_dir=out_dir)
 
 

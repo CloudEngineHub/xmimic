@@ -13,8 +13,8 @@ release (exact BlinkMimic algorithm match), see tag `v1` or run `python train.py
   <img alt="Time to target on H100: BlinkMimic, InstantTrack v1.3, XMimic v1, and XMimic v2 on 1 to 4 GPUs" src="figures/time_to_target.png">
 </picture>
 
-<p align="center"><img src="figures/xmimic.gif" width="720" alt="XMimic: fast motion-tracking training on the Unitree G1"></p>
-<p align="center"><sub>The G1 driven by an XMimic policy replayed in MuJoCo on a CPU.</sub></p>
+<p align="center"><img src="figures/xmimic.gif" width="720" alt="XMimic v2: 22.8x faster whole-body motion tracking on the Unitree G1"></p>
+<p align="center"><sub>The G1 driven by an XMimic v2 policy after 8 s of training (4 H100s), replayed in MuJoCo on CPU.</sub></p>
 
 ## Results
 
