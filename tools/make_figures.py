@@ -234,31 +234,6 @@ def bars(res, summ, keys, labels, name, theme, title, subtitle, left_in=2.1, has
                 color=t["ink2"], fontsize=11, clip_on=False)
     ax.text(x_mean, -0.85, "mean", transform=col, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
     ax.text(x_speed, -0.85, "speedup", transform=col, va="center", ha="left", color=t["muted"], fontsize=9.5, clip_on=False)
-    # Seconds-scale zoom inset for the sub-minute v2 & v3 rows in the open lower-right quadrant (main chart only)
-    zoom_keys = [k for k in keys if k.startswith("xmimic_v2_") or k.startswith("xmimic_v3_")]
-    if has_v2 and name == "time_to_target" and len(zoom_keys) >= 2:
-        inset = ax.inset_axes([0.35, 0.12, 0.62, 0.43])
-        inset.set_facecolor(t["surface"])
-        for spn in inset.spines.values():
-            spn.set_color(t["grid"])
-            spn.set_linewidth(1.0)
-        inset.spines["top"].set_visible(False)
-        inset.spines["right"].set_visible(False)
-        z_max_s = max(max(summ[k]["held"]) for k in zoom_keys) * 60.0
-        inset_top = float(np.ceil((z_max_s + 4.0) / 10.0) * 10.0)
-        inset.set_xlim(0, inset_top)
-        inset.set_ylim(len(zoom_keys) - 0.55, -0.55)
-        inset.grid(axis="x", color=t["grid"], lw=0.8)
-        inset.set_axisbelow(True)
-        fig.canvas.draw()
-        for j, k in enumerate(zoom_keys):
-            secs = [x * 60.0 for x in summ[k]["held"]]
-            rounded_bar(inset, j, float(np.mean(secs)), 0.54, color_of(k, t, has_v2=True, has_v3=has_v3), radius_px=3.0)
-            inset.scatter(secs, [j] * len(secs), s=22, facecolor=t["surface"], edgecolors=t["ink"], linewidths=1.0, zorder=3)
-        z_lbls = [(("v3 " if k.startswith("xmimic_v3_") else "v2 ") if has_v3 else "") + f"{res[k]['gpus']} GPU" + ("s" if res[k]["gpus"] > 1 else "") for k in zoom_keys]
-        inset.set_yticks(range(len(zoom_keys)), z_lbls, color=t["ink2"], fontsize=8.6)
-        inset.tick_params(axis="both", length=0, colors=t["ink2"], labelsize=8.6)
-        inset.set_title("zoom: XMimic v2 & v3 (seconds)" if has_v3 else "zoom: XMimic v2 (seconds)", loc="left", color=t["muted"], fontsize=9.0, pad=5)
     ax.set_yticks(range(n), [labels[k] for k in keys], color=t["ink"], fontsize=11.5)
     ax.tick_params(axis="y", pad=8)
     ax.set_xlabel("training time to the target (minutes, compilation excluded)", color=t["ink2"], fontsize=10.5)
