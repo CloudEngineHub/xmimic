@@ -13,7 +13,7 @@ W[j, o] = s_in[j] s_out[o] W[p_in[j], p_out[o]]. The ties are kept without any c
 (1) the start weights are projected onto the tied set (scaled by sqrt(2), which keeps the variance of torch's default
 init), (2) every gradient is projected before the optimizer step, G <- 0.5 (G + P G P^T). Adam is elementwise and Muon's
 Newton-Schulz is a polynomial in the matrix, so both keep a tied gradient tied. (3) The running normalizers are projected
-after every update (mean <- 0.5 (mean + P mean), var <- 0.5 (var + |P| var)).
+after every update by pooling the first and second moments of the data and its reflection.
 
 ``check`` proves the maps on the box against algorithm.Mirror, mdp.obs, nets.wm_inputs, nets.wm_targets and motion.goal,
 and proves the equivariance of both networks with random tied weights. It prints SYMCHECK lines and raises on a failure.
@@ -33,6 +33,51 @@ from .motion import CONTROL_DT
 from .rot import mm3, quat_to_mat, so3_exp
 
 M3 = np.asarray([1.0, -1.0, 1.0], np.float32)
+
+
+def infer_mirror_from_model(mj_model, joint_names, prefix: str = "robot/"):
+    """Exact sagittal mirror (perm, sign) of hinge joints from MuJoCo world-frame anchors and axes at q=0.
+
+    Under reflection M = diag(1, -1, 1), a point transforms as M p and a rotation axis (axial vector) as
+    det(M) M a = -M a = (-ax, +ay, -az).
+    """
+    import mujoco
+
+    d = mujoco.MjData(mj_model)
+    d.qpos[:] = 0.0
+    for j in range(mj_model.njnt):
+        if mj_model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+            d.qpos[mj_model.jnt_qposadr[j] + 3] = 1.0
+    mujoco.mj_forward(mj_model, d)
+    names = list(joint_names)
+    jids = []
+    for n in names:
+        jid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, f"{prefix}{n}")
+        if jid < 0:
+            jid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, n)
+        assert jid >= 0, f"joint {n!r} not found in MjModel"
+        jids.append(jid)
+    M = np.asarray([1.0, -1.0, 1.0], dtype=np.float64)
+    anchors = np.asarray([d.xanchor[jid] for jid in jids], dtype=np.float64)
+    axes = np.asarray([d.xaxis[jid] for jid in jids], dtype=np.float64)
+    J = len(names)
+    perm, sign = np.empty(J, dtype=np.int64), np.empty(J, dtype=np.float32)
+    for i in range(J):
+        ref_p = anchors[i] * M
+        ref_a = -(axes[i] * M)
+        p_dist = np.linalg.norm(anchors - ref_p[None], axis=-1)
+        a_dot = axes @ ref_a
+        cands = [k for k in range(J) if p_dist[k] < 1e-2 and abs(a_dot[k]) > 0.99]
+        if len(cands) > 1:
+            partner = names[i].replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+            named = [k for k in cands if names[k] == partner]
+            cands = named if named else [min(cands, key=lambda k: p_dist[k])]
+        assert len(cands) == 1, f"could not uniquely infer mirror partner for joint {names[i]!r}: cands={[names[k] for k in cands]}"
+        k = cands[0]
+        perm[i] = k
+        sign[i] = float(np.sign(a_dot[k]))
+    assert np.array_equal(perm[perm], np.arange(J)) and np.array_equal(sign[perm], sign), "inferred mirror map is not an involution"
+    return perm, sign
 
 
 def _ident(n, sign=None):
@@ -135,9 +180,12 @@ def proj_tree(tree, maps, init=False):
 
 
 def rn(st, m):
-    """A running normalizer projected onto the mirror-symmetric statistics."""
+    """Match moments of the original stream and its reflection, counting each real sample once."""
     p, s = jnp.asarray(m[0]), jnp.asarray(m[1])
-    return {**st, "mean": 0.5 * (st["mean"] + st["mean"][p] * s), "var": 0.5 * (st["var"] + st["var"][p])}
+    mu, mirrored = st["mean"], st["mean"][p] * s
+    mean = 0.5 * (mu + mirrored)
+    var = 0.5 * (st["var"] + st["var"][p]) + 0.25 * jnp.square(mu - mirrored)
+    return {**st, "mean": mean, "var": var}
 
 
 def _err(a, b):

@@ -9,13 +9,34 @@ train_log.csv and args.json go to --log_dir; evaluate them with python -m xmimic
 """
 
 import os
+import subprocess
 import sys
+
+
+def _gpu_info():
+    """Return first visible GPU's ((major, minor), vram_mb) via nvidia-smi (index or UUID safe), or ((0, 0), 0)."""
+    try:
+        vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+        cmd = ["nvidia-smi", "--query-gpu=compute_cap,memory.total", "--format=csv,noheader,nounits"]
+        if vis:
+            cmd[1:1] = ["-i", vis]
+        cc_s, mem_s = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True).splitlines()[0].split(",")
+        maj, mn = cc_s.strip().split(".")
+        return (int(maj), int(mn)), int(float(mem_s.strip()))
+    except Exception:
+        return (0, 0), 0
+
 
 # XLA's device description as a launch setting (native/xmdev.cpp). XMIMIC_XLA_DESC=<name> or a list
 # "36=9001000,37=384" of CUDA device attributes (36 memory clock kHz, 37 memory bus bits, 13 clock kHz, 38 L2 bytes).
 # XLA's fusion cost model reads these numbers. With the memory bandwidth of an L40S ("bw"), XLA fuses more aggressively
 # on Hopper GPUs and every XLA program runs a few percent faster with bitwise identical numerics. Default off.
-XLA_DESCS = {"bw": {36: 9001000, 37: 384}, "bwclk": {36: 9001000, 37: 384, 13: 2520000}}
+XLA_DESCS = {
+    "bw": {36: 9001000, 37: 384},
+    "bwclk": {36: 9001000, 37: 384, 13: 2520000},
+    "halfbw": {36: 4500000, 37: 384},
+    "qtrbw": {36: 2250000, 37: 384},
+}
 
 
 def xla_description():
@@ -42,47 +63,52 @@ def xla_description():
     os.execve(sys.executable, list(sys.orig_argv), env)
 
 
-# Named v2 presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
+# Named presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
 # Any explicit CLI flag overrides the preset (whether placed before or after --form), and already-set env vars are kept.
-# best1..best4 = fastest v2 configurations on 1 to 4 GPUs (NablaEngine physics, custom FFI kernels, mirror-tied policy,
-# RMSNorm world model, updated reset/hold recipe, and multi-GPU layouts). mach1 / mach4 = machinery-only presets that
-# keep the exact v1 algorithm on MuJoCo Warp. Multi-GPU forms require CUDA MPS (started automatically by run_best.sh).
-# --nabla_defs SPLIT_POST_MINB=16 fits NablaEngine's Newton kernel to 16 worlds per SM (bitwise identical states).
+# best1..best4 = fastest configurations on 1 to 4 GPUs (NablaEngine physics, custom FFI kernels + bf16 ELU + SoA imagination,
+# mirror-tied policy & world model with block-diagonal Polar-5 NorMuon, and multi-GPU layouts). mach1 / mach4 = machinery-only
+# presets keeping the v1 algorithm on MuJoCo Warp. sim2real1 / sim2real4 = opt-in hardware-ready presets (0% overhead on best*).
+# Multi-GPU forms require CUDA MPS (started automatically by run_best.sh).
 _RECIPE = ("--physics nabla --probe_physics nabla --nabla_hull 1 --nabla_defer 0 --enc_hidden 1024,512,256 --wm_norm rms "
-           "--wm_lr_mult 2 --critic_lr_mult 2 --pi_sym 1 --lr_decay_ret 5.0 --lr_decay_by 700 --lr_decay_len 200 "
+           "--wm_lr_mult 2 --critic_lr_mult 2 --pi_sym 1 --lr_decay_ret 0 --lr_decay_by 700 --lr_decay_len 200 "
            "--src_share 0.1 --src_cap 500 --fail_lead 6 --fail_decay 0.99 --def_share 0.8 --nabla_defs SPLIT_POST_MINB=16")
-# Hold recipe for the fast v2 forms: 4 collection steps per update (--utd 0.25), short episodes with 25% long episodes
-# (cap 125, --soft_k 2), fast failure decay (--fail_decay 0.99), short policy EMA (--pi_ema 0.99), tilted-reference
-# world-model windows (--hard_slots 0.25), training-only root-rotation termination (--term_rot 1.5), and clipped/scaled
-# imagined gradients (--pi_gclip 2 --pi_gam 1.02).
 _HOLD4 = ("--utd 0.25 --soft_k 2 --max_episode_steps 125 --ep_long_share 0.25 --src_share 0 --fail_lead 1 --pi_ema 0.99 "
           "--hard_slots 0.25 --hard_pi_p 0 --term_rot 1.5 --pi_gclip 2 --pi_gam 1.02")
-# goaltab: precomputed per-frame goal lookup table. ffiwm / ffiwmfit: fused CUDA FFI kernels for bf16(silu(rms_norm(u + b, g))) in imagination and world-model fit.
-_LEARN = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm XMIMIC_XLA_DESC=bw"
-_LEARN_FIT = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm,ffiwmfit XMIMIC_XLA_DESC=bw"
-_COLLECT = "XMIMIC_RN_FUSE=1 XMIMIC_TAIL_LEAN=1 XMIMIC_KIN_SOA=1 XMIMIC_BIN_SAMPLER=icdf"  # lean collection step
+_V3 = ("--wm_sym 1 --wm_mirror 0 --wm_window 8 --wm_step_gamma 0.96 --wm_lr_mult 4.5 --wm_lr_end 0.4 "
+       "--wm_decay_at 150 --wm_decay_len 350 --wm_huber 3.0 --pi_lr_mult 6 --pi_ema 0.99 --pi_ema_warm 8 "
+       "--pi_beta1 0.85 --pi_mom 0.88 --wm_mom 0.90 --ns_steps 5 --ns_polar 1 --pi_normuon 1 --wm_normuon 1 "
+       "--warmup_steps 32 --critic_epochs 2 --critic_minibatches 3 --critic_lr_mult 4 --critic_vmax 1 --reset_keep_sq 1 "
+       "--track_dense 0.4 --td_fade_it 1200 --lr_decay_interval 50 --hard_r22 0.6 --hard_lead 35")
+_LEARN = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm XMIMIC_XLA_DESC=auto"
+_LEARN_V3 = ("XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm,ffiwmfit,elubf16 "
+             "XMK_FMAD=1 XMK_FASTMATH=1 XMIMIC_STEP_WM=1 XMIMIC_SKIP_PI_SORT=1 XMIMIC_IMAG_SOA=1 XMIMIC_SC_STAY=1 XMIMIC_XLA_DESC=auto")
+_COLLECT = "XMIMIC_RN_FUSE=1 XMIMIC_TAIL_LEAN=1 XMIMIC_KIN_SOA=1 XMIMIC_BIN_SAMPLER=icdf"
 _LAY = "XMIMIC_DISPATCH_THREADS=1 XMIMIC_PACK_MSGS=1 XMIMIC_STATS_RIDE=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_STATS_HOST=1"
 _MJW = "--probe_physics nabla --phys_call thin --phys_fuse 3 --phys_dense 0 --phys_cull 1"
 FORMS = {
-    # 1 GPU: hold recipe at 3.3 collection steps per update (--utd 0.3), with hard-frame windows following current failures.
-    "best1": ("1GPU", "XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 " + _COLLECT + " " + _LEARN, _RECIPE + " " + _HOLD4 + " --utd 0.3 --hard_follow 1.0"),
-    # 4 GPUs (AWLL pair layout: actor+prober | WM | learner 1 | learner 2) with persistent address-stable gradient stages
-    # (XMIMIC_PERSIST=1), look-ahead dispatch (XMIMIC_PAIR_AHEAD=1), 2048 MB arena, predicted-policy second gradient
-    # (XMIMIC_PAIR_LWP=1: learner 2 evaluates at theta + (theta - theta_prev)), and fused WM-fit RMSNorm+SiLU kernel (ffiwmfit).
+    "best1": ("1GPU", "XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 " + _COLLECT + " " + _LEARN_V3,
+              _RECIPE + " " + _HOLD4 + " " + _V3
+              + " --utd 0.35 --hard_follow 1.0 --wm_batches 4 --wm_batch 1024 --pi_batch 1024 "
+              + "--lr_decay_by 380 --lr_decay_len 150"),
     "best4": ("AWLL", _LAY + " XMIMIC_PAIR=1 XMIMIC_PAIR_SERIAL=1 XMIMIC_CRIT_DEV=2,3 XMIMIC_ARENA_MB=2048 XMIMIC_TOUCH=1 "
-              "XMIMIC_TOUCH_WM=1 XMIMIC_ROWS_BG=1 XMIMIC_LOG_BG=3 XMIMIC_LEAN_SIM=1 XMIMIC_PERSIST=1 XMIMIC_PAIR_AHEAD=1 XMIMIC_PAIR_LWP=1 " + _COLLECT + " " + _LEARN_FIT,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4),
-    # 2 GPUs (AL layout): moves the last WM fit onto GPU 1 (XMIMIC_AL_WM_TAIL=1) to balance both GPUs, prober on GPU 0,
-    # 5 collection steps per update (--utd 0.2), and rate ramp from iteration 500.
+              "XMIMIC_TOUCH_WM=1 XMIMIC_ROWS_BG=1 XMIMIC_LOG_BG=3 XMIMIC_LEAN_SIM=1 XMIMIC_PERSIST=1 XMIMIC_PAIR_AHEAD=1 "
+              "XMIMIC_PAIR_LWP=1 XMIMIC_SYM_AT=grad XMIMIC_PACK_CARRY_W=1 XMIMIC_CRIT_FEAT_W=1 " + _COLLECT + " " + _LEARN_V3,
+              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3
+              + " --utd 0.30 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --critic_muon 1 "
+              + "--lr_decay_by 350 --lr_decay_len 140"),
     "best2": ("AL", "XMIMIC_AL_WM_TAIL=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad "
-              + _COLLECT + " " + _LEARN, _RECIPE + " --prober_gpu 0 " + _HOLD4 + " --utd 0.2 --lr_decay_by 500"),
-    # 3 GPUs (AWL layout: actor+critic+prober | world model | policy): 7 WM fits per iteration with critic on GPU 0
-    # (XMIMIC_CRIT_DEV=0), 3x WM/critic rates, policy grad clip 1, policy lr mult 6, and shorter EMA 0.98.
-    "best3": ("AWL", _LAY + " XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad XMIMIC_CRIT_DEV=0 " + _COLLECT + " " + _LEARN,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " --utd 0.2 --lr_decay_by 500 --wm_batches 7 --wm_lr_mult 3 --critic_lr_mult 3 --pi_gclip 1 --pi_lr_mult 6 --pi_ema 0.98"),
-    "mach1": ("1GPU", _LEARN, _MJW),  # without XMIMIC_LOG_BG: on one card with MuJoCo Warp its thread races the first graph capture
+              + _COLLECT + " " + _LEARN_V3,
+              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3
+              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 380 --lr_decay_len 150"),
+    "best3": ("AWL", _LAY + " XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad XMIMIC_CRIT_DEV=0 XMIMIC_CRIT_FEAT_W=1 "
+              + _COLLECT + " " + _LEARN_V3,
+              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3
+              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 380 --lr_decay_len 150"),
+    "mach1": ("1GPU", _LEARN, _MJW),
     "mach4": ("AWLP", _LAY + " XMIMIC_PROBER_PROC=1 XMIMIC_LOG_BG=1 " + _LEARN, _MJW),
 }
+FORMS["sim2real1"] = (FORMS["best1"][0], FORMS["best1"][1], FORMS["best1"][2] + " --sim2real 1")
+FORMS["sim2real4"] = (FORMS["best4"][0], FORMS["best4"][1], FORMS["best4"][2] + " --sim2real 1")
 
 
 def form(argv):
@@ -104,18 +130,36 @@ def runtime_defaults():
     inherit them): cuBLAS for every GEMM (Triton GEMM fusions are slower for these sizes on Hopper), 90 % of the GPU memory
     preallocated, and a persistent compilation cache (with XLA's autotuning cache) so that later runs load their programs
     instead of compiling them. Python tracebacks are left out of the compiled programs' metadata, which halves cache loads."""
+    # Hopper (sm_90) wants L40S-bw spoof + cuBLAS; Blackwell (sm_120), Ada (sm_89) & Ampere sm_86 want native desc + Triton GEMM.
+    cc, vram_mb = _gpu_info()
+    if os.environ.get("XMIMIC_XLA_DESC") == "auto":
+        os.environ["XMIMIC_XLA_DESC"] = "bw" if cc == (9, 0) else "none"
     xla_description()
     flags = os.environ.get("XLA_FLAGS", "")
-    if "xla_gpu_enable_triton_gemm" not in flags:
+    if "xla_gpu_enable_triton_gemm" not in flags and cc not in ((8, 6), (8, 9)) and cc[0] < 12:
         os.environ["XLA_FLAGS"] = (flags + " --xla_gpu_enable_triton_gemm=false").strip()
-    os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
+    if 0 < vram_mb <= 14000:
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    else:
+        os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "xmimic", "jax"))
     os.environ.setdefault("JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS", "false")
+    return cc, vram_mb
 
 
 def main(argv=None):
-    argv = form(sys.argv[1:] if argv is None else list(argv))
-    runtime_defaults()
+    user_argv = sys.argv[1:] if argv is None else list(argv)
+    argv = form(user_argv)
+    _, vram_mb = runtime_defaults()
+    explicit = {a.partition("=")[0] for a in user_argv}
+    if 0 < vram_mb <= 14000:
+        low = []
+        for k, v in (("--num_envs", "2048"), ("--buffer_steps", "500"), ("--pi_batch", "512"), ("--wm_batch", "512")):
+            if k not in explicit:
+                low += [k, v]
+        if low:
+            print(f"low-VRAM GPU ({vram_mb} MiB): applying {' '.join(low)} (override with explicit flags)", flush=True)
+            argv = argv + low
     from xmimic.config import parse_args
 
     cfg = parse_args(argv)

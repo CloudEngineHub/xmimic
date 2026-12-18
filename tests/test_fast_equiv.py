@@ -169,10 +169,12 @@ def test_rot(env):
     report("elementwise rotations: so3_log", "fp32", float(jnp.abs(rot.so3_log(R) - fn.so3_log(R)).max() / jnp.abs(rot.so3_log(R)).max()), "")
     ga = jax.grad(lambda R: (rot.so3_log(R) ** 2 * jnp.arange(1, 4)).sum())(R)
     gb = jax.grad(lambda R: (fn.so3_log(R) ** 2 * jnp.arange(1, 4)).sum())(R)
-    same_nan = bool(jnp.array_equal(jnp.isnan(ga), jnp.isnan(gb)))  # both NaN at the exact identity (norm of a zero vector)
-    fin = jnp.isfinite(ga)
-    err = float(jnp.abs(jnp.where(fin, ga - gb, 0)).max() / jnp.abs(jnp.where(fin, ga, 0)).max())
-    report("elementwise rotations: so3_log gradient", "fp32", err if same_nan else 1.0, "", extra=f"(NaN at identity in both: {same_nan})")
+    finite = bool(jnp.isfinite(ga).all() & jnp.isfinite(gb).all())
+    err = float(jnp.abs(ga - gb).max() / jnp.maximum(jnp.abs(ga).max(), 1e-12))
+    report("elementwise rotations: so3_log gradient", "fp32", err if finite else 1.0, "", extra=f"(finite: {finite})")
+    for mod in (rot, fn):
+        jac = jax.jacrev(lambda x: mod.so3_log(rot.so3_exp(x)))(jnp.zeros(3))
+        np.testing.assert_allclose(np.asarray(jac), np.eye(3), atol=1e-6)
 
 
 def test_ln(env):

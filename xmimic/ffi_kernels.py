@@ -69,6 +69,8 @@ def _load():
             jax.ffi.register_ffi_target("xm_ln_silu_bwd", jax.ffi.pycapsule(lib.XmLnSiluBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_step_fwd", jax.ffi.pycapsule(lib.XmStepFwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_step_bwd", jax.ffi.pycapsule(lib.XmStepBwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_step_wm_fwd", jax.ffi.pycapsule(lib.XmStepWmFwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_step_wm_bwd", jax.ffi.pycapsule(lib.XmStepWmBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_fwd", jax.ffi.pycapsule(lib.XmRmsSiluFwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_bwd", jax.ffi.pycapsule(lib.XmRmsSiluBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_bwdg", jax.ffi.pycapsule(lib.XmRmsSiluBwdG), platform="CUDA")
@@ -77,6 +79,8 @@ def _load():
             _register_cmd_buffer("xm_ln_silu_bwd", ctypes.cast(lib.XmLnSiluBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_step_fwd", ctypes.cast(lib.XmStepFwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_step_bwd", ctypes.cast(lib.XmStepBwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_step_wm_fwd", ctypes.cast(lib.XmStepWmFwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_step_wm_bwd", ctypes.cast(lib.XmStepWmBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_fwd", ctypes.cast(lib.XmRmsSiluFwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_bwd", ctypes.cast(lib.XmRmsSiluBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_bwdg", ctypes.cast(lib.XmRmsSiluBwdG, ctypes.c_void_p).value)
@@ -104,6 +108,7 @@ def _load():
                 jax.block_until_ready(tiny(z, z, v, v, v))
     except Exception as e:  # noqa: BLE001  (no library, no GPU: the JAX forms are used)
         _LIB, _ERR = None, repr(e)
+        print(f"[xmimic.ffi_kernels] WARNING: FFI library disabled ({_ERR})", flush=True)
 
 
 def available() -> bool:
@@ -139,8 +144,8 @@ def ln_silu_bwd(da, u, bd, g, lb, rows_per_block: int | None = None, cpt: int | 
 
 
 def can_rms(n: int) -> bool:
-    """True when native/xmk.cpp xm_rms_silu_fwd / xm_rms_silu_bwd take a layer of width n (library loaded, 8 columns per thread)."""
-    return n % 256 == 0 and n <= 8192 and available()
+    """True when native/xmk.cpp xm_rms_silu_fwd / xm_rms_silu_bwd take a layer of width n (N=384 or multiple of 256)."""
+    return (n == 384 or n % 256 == 0) and n <= 8192 and available()
 
 
 def rms_silu_fwd(u, bd, g):
@@ -200,3 +205,17 @@ def step_bwd(X, y, rr, C, gX1, gO, gFT):
     f32 = jnp.float32
     out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_Y), f32), jax.ShapeDtypeStruct((B, STEP_J), f32))
     return jax.ffi.ffi_call("xm_step_bwd", out)(X, y, rr, C, gX1, gO, gFT)
+
+
+def step_wm_fwd(X, y, C):
+    """(X1 (B,76), FT (B,71)) of lightweight WM-only step kernel (zero O/RR/NZ/DQ0/A)."""
+    B, f32 = X.shape[0], jnp.float32
+    out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_F), f32))
+    return jax.ffi.ffi_call("xm_step_wm_fwd", out)(X, y, C)
+
+
+def step_wm_bwd(X, y, C, gX1, gFT):
+    """(dX (B,76), dy (B,70)) of lightweight WM-only step kernel."""
+    B, f32 = X.shape[0], jnp.float32
+    out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_Y), f32))
+    return jax.ffi.ffi_call("xm_step_wm_bwd", out)(X, y, C, gX1, gFT)

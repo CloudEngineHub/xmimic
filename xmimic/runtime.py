@@ -204,7 +204,7 @@ class RunLog:
             if self.decay_at < 0 <= da:
                 self.decay_at = da
                 print(f"lr decay trigger at it {da} (ep_ret {ep_ret:.3f})", flush=True)
-        if it % c.ckpt_every == 0 or it >= c.iterations:
+        if (c.ckpt_every > 0 and it % c.ckpt_every == 0) or it >= c.iterations:
             self.futures.append(self.pool.submit(self._ckpt, it, now - self.t0, float(st["sim_steps"][-1]), avg_flat))
         return (now - self.t0) / 60
 

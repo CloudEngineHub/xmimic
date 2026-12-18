@@ -30,6 +30,9 @@ class Config:
     pi_batch: int = 2048  # imagined rollouts per policy update
     lr: float = 4e-4
     wm_lr_mult: float = 1.0  # TRACK SCALE: the world-model rate is lr x this (1.0 = the published recipe)
+    wm_lr_end: float = 1.0  # linear decay of wm_lr_mult to wm_lr_mult * wm_lr_end over wm_decay_at..+wm_decay_len (1.0 = constant)
+    wm_decay_at: int = 200
+    wm_decay_len: int = 400
     critic_lr_mult: float = 1.0  # TRACK SCALE: the critic rate is lr x this (1.0 = the published recipe)
     gamma: float = 0.99
     lam: float = 0.95
@@ -74,8 +77,16 @@ class Config:
     hard_follow: float = 0.0  # static (one-card form): chance that a window candidate in a bin where the policy fails NOW is preferred like a hard frame (0 = off)
     census: int = 0  # 1 (1GPU layout): log per-bin world-steps, terminations, timeouts, resets and the reset statistics
     pi_beta1: float = 0.9
+    pi_mom: float = 0.95  # Muon momentum for policy hidden matrices (0.95 = published)
+    wm_mom: float = 0.95  # Muon momentum for world-model hidden matrices (0.95 = published)
+    ns_steps: int = 5  # Muon Newton-Schulz iterations (5 = published; 3..4 faster)
+    ns_polar: int = 0  # 1: Polar Express optimal per-step coefficients (faster orthogonalization in 3 steps)
+    pi_normuon: int = 0  # 1: NorMuon per-column RMS equalization on policy hidden matrices
+    wm_normuon: int = 0  # 1: NorMuon per-column RMS equalization on world-model hidden matrices
+    critic_muon: int = 0  # 1: apply Muon (with ns_steps/ns_polar) to critic hidden matrices
     pi_clip_value: float = 0.1  # elementwise policy-gradient clip
     pi_ema: float = 0.995  # weight average of the policy; the average is the deployed and evaluated policy
+    pi_ema_warm: float = 0.0  # >0: EMA decay warm-up min(pi_ema, (1 + t) / (K + t)) after t policy updates (0: fixed pi_ema)
     term_rot: float = 0.0  # TRACK XSLAYOUT (ALGO): a TRAINING-ONLY extra termination. A training episode and an imagined rollout also end
     #                        when the root rotation angle against the reference is above this many rad (0: off, the published rule).
     #                        The evaluator and the probe sweeps keep the published rule (height and tilt). WHY: jumps1_subject2 fails
@@ -85,7 +96,8 @@ class Config:
     contact_reward: float = 0.25
     wm_mirror: float = 0.5  # share of each world-model batch mirrored left-right
     pi_lr_mult: float = 4.0  # policy LR multiplier until the decay trigger, then ramped down to 1 over lr_decay_len
-    lr_decay_ret: float = 0.75  # decay trigger: mean episode return of a log interval reaches this ...
+    lr_decay_interval: int = 0  # 0 preserves log_every. Use 50 to reproduce the short-run trigger window.
+    lr_decay_ret: float = 0.75  # decay trigger: mean episode return of a decision window reaches this ...
     lr_decay_len: int = 300
     lr_decay_by: int = 1400  # ... or this iteration is reached
     lr_decay_iters: int = 250_000  # cosine LR schedule length
@@ -165,21 +177,67 @@ class Config:
     #                                friction 1, where NablaEngine equals MuJoCo at float32 level)
     njmax: int = 256  # MuJoCo Warp constraint rows per world (BlinkMimic: 500; 256 overflows a few times per run)
     imag_remat: str = "none"  # none | dots | full: recompute imagination activations in the backward pass to save memory
+    # ---- opt-in sim2real and shaping (all default 0 / "default" = zero overhead on headline benchmarks)
+    trust_xml: int = 0  # 1: keep scene.xml parameters without checking/overwriting from meta["exact"]
+    sim2real: int = 0  # 1: enable hardware-ready preset (obs_mode=tilt, settled_starts=1, delay 0-40 ms, speed_limit=1, dr_pd=0.15, smoothness + self-col)
+    obs_mode: str = "default"  # default (BlinkMimic global-yaw ref ori) | tilt (yaw-cancelled IMU-only tracking, zero mocap/odometry)
+    settled_starts: int = 0  # 1: initialize a_prev = (q - default_q - dq0) / alpha on reset (removes step-0 handover impulse)
+    delay_max_substeps: int = 0  # >0: substep-exact action delay U{0..N} substeps (8 = 0..40 ms) + differentiable substep-averaged delay in WM/BPTT
+    speed_limit: int = 0  # 1: asymmetric DC motor torque-speed curve (rolls off motoring torque, preserves full regenerative braking)
+    dr_pd: float = 0.0  # >0: per-episode kp/kd randomization U[1-d, 1+d] + true floor+robot friction randomization [0.4, 1.25]
+    track_dense: float = 0.0  # >0: pseudo-Huber dense body/root tracking aid in imagination
+    td_fade_it: int = 0  # >0: linearly fade track_dense from 1 to 0 over the first td_fade_it policy updates (0: constant)
+    w_q_track: float = 0.0  # >0: direct joint-position tracking exp(-mean((q - ref_q)^2) / 0.25) in imagination
+    w_action_jerk: float = 0.0  # <0: 2nd-order action smoothness sum((a_t - 2 a_{t-1} + a_{t-2})^2) in imagination
+    w_qacc: float = 0.0  # <0: joint velocity-delta (accel) penalty sum((qd_t - qd_{t-1})^2) in imagination
+    w_torque_lim: float = 0.0  # <0: pre-clip torque-near-limit penalty sum(relu(|tau|/effort - 0.85)^2) in imagination
+    w_self_col: float = 0.0  # <0: differentiable JAX FK non-adjacent body-sphere self-collision penalty in imagination
+    # ---- zero-overhead stability & accuracy options (all default 0 = bitwise unchanged)
+    critic_vmax: int = 0  # 1: clamp critic bootstrap & GAE targets to MAX_STEP_REWARD/(1-gamma) and skip critic fit on non-finite actor grad
+    reset_keep_sq: int = 0  # 1: effort-squared rehearsal memory (soft^2 instead of soft) in reset mixture
+    wm_huber: float = 0.0  # >0: pseudo-Huber delta in wm_loss (0 = MSE; dampens rare contact-spike outliers)
+    wm_step_gamma: float = 1.0  # geometric weight wm_step_gamma**j across wm_window steps (1.0 = uniform)
 
     @property
     def gpus(self) -> int:
         return GPUS_PER_LAYOUT[self.layout]
 
 
+SIM2REAL_DEFAULTS = {
+    "obs_mode": "tilt",
+    "settled_starts": 1,
+    "delay_max_substeps": 8,
+    "speed_limit": 1,
+    "dr_pd": 0.15,
+    "w_q_track": 0.3,
+    "w_action_jerk": -0.07,
+    "w_qacc": -0.004,
+    "w_torque_lim": -0.25,
+    "w_self_col": -2.0,
+}
+
+
 def parse_args(argv=None) -> Config:
     p = argparse.ArgumentParser(description="Train XMimic (all options: xmimic/config.py).", allow_abbrev=False)
     for f in dataclasses.fields(Config):
         p.add_argument("--" + f.name, type=type(f.default), default=f.default)
-    cfg = Config(**vars(p.parse_args(argv)))
+    ns = p.parse_args(argv)
+    # Apply --sim2real 1 bundle only to fields that were not explicitly overridden on the CLI
+    raw = list(argv) if argv is not None else None
+    if ns.sim2real:
+        import sys
+
+        toks = {a.partition("=")[0] for a in (sys.argv[1:] if raw is None else raw)}
+        for k, v in SIM2REAL_DEFAULTS.items():
+            if f"--{k}" not in toks:
+                setattr(ns, k, v)
+    cfg = Config(**vars(ns))
     assert cfg.layout in LAYOUTS, f"--layout must be one of {LAYOUTS}"
     assert cfg.learner in ("fast", "reference"), "--learner must be fast or reference"
     assert cfg.learner == "fast" or (cfg.pi_gclip == 0 and cfg.pi_gam == 0), "--pi_gclip and --pi_gam are read by --learner fast only"
     assert cfg.imag_remat in ("none", "dots", "full"), "--imag_remat must be none, dots or full"
+    assert cfg.obs_mode in ("default", "tilt"), "--obs_mode must be default or tilt"
+    assert 0 <= cfg.delay_max_substeps <= 8, "--delay_max_substeps must be in [0, 8] (0..40 ms)"
     norms = ("none", "ln", "rms", "dyt", "ln1", "rms1", "dyt1")
     acts = ("elu", "silu", "gelu", "relu", "mish", "tanh")
     assert cfg.pi_norm in norms and cfg.wm_norm in norms and cfg.critic_norm in norms, f"norms must be one of {norms}"

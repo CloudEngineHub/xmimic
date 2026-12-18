@@ -71,3 +71,19 @@ xmimic_v1_4gpu_h100,"XMimic v1, 4 GPUs (c43 H100 control)",4,0,xmimic_v1_4gpu_h1
 xmimic_v1_4gpu_h100,"XMimic v1, 4 GPUs (c43 H100 control)",4,1,xmimic_v1_4gpu_h100/seed1.csv
 xmimic_v1_4gpu_h100,"XMimic v1, 4 GPUs (c43 H100 control)",4,2,xmimic_v1_4gpu_h100/seed2.csv
 xmimic_v1_4gpu_h100,"XMimic v1, 4 GPUs (c43 H100 control)",4,3,xmimic_v1_4gpu_h100/seed3.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,10,xmimic_v3_1gpu/seed10.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,11,xmimic_v3_1gpu/seed11.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,12,xmimic_v3_1gpu/seed12.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,13,xmimic_v3_1gpu/seed13.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,14,xmimic_v3_1gpu/seed14.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,15,xmimic_v3_1gpu/seed15.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,16,xmimic_v3_1gpu/seed16.csv
+xmimic_v3_1gpu,"XMimic v3, 1 GPU (best1)",1,17,xmimic_v3_1gpu/seed17.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,10,xmimic_v3_4gpu/seed10.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,11,xmimic_v3_4gpu/seed11.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,12,xmimic_v3_4gpu/seed12.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,13,xmimic_v3_4gpu/seed13.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,14,xmimic_v3_4gpu/seed14.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,15,xmimic_v3_4gpu/seed15.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,16,xmimic_v3_4gpu/seed16.csv
+xmimic_v3_4gpu,"XMimic v3, 4 GPUs (best4)",4,17,xmimic_v3_4gpu/seed17.csv

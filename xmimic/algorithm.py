@@ -27,7 +27,8 @@ from .kin import Kinematics
 from .mdp import MDP, flatten_state, inv_dim, obs_dim, state_dim, unflatten_state
 from .model import load_model
 from .motion import CONTROL_DT, GOAL_Q_OFFSET, load_motion
-from .sim import Sim
+from .self_col import SelfCollision
+from .sim import Sim, delay_blend
 
 # floors of the world model's per-dimension error scale: position, rotation, linear and angular velocity (then joints)
 ERR_FLOOR_PARTS = ((3, 3e-3), (3, 5e-3), (3, 2e-2), (3, 5e-2))
@@ -101,17 +102,27 @@ def flat32(tree):
 
 
 class Mirror:
-    """Sagittal mirror M = diag(1, -1, 1) of states, joints (left/right swapped, roll and yaw joints negated) and the sim
-    context (blinkmimic/mirror.py): world-model data augmentation."""
+    """Sagittal mirror M = diag(1, -1, 1) of states, joints and the sim context (world-model data augmentation & sym ties).
 
-    def __init__(self, joint_names, layout):
+    Prefers explicit ``meta["mirror_perm"]`` / ``meta["mirror_sign"]``, else infers exact joint permutations and axis
+    signs from ``mj_model`` at q=0 (handles negated right-side pitch axes), falling back to left_/right_ naming only when
+    no model is supplied.
+    """
+
+    def __init__(self, joint_names, layout, meta=None, mj_model=None):
         names = list(joint_names)
-        perm, sign = [], []
-        for n in names:
-            partner = n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
-            perm.append(names.index(partner))
-            sign.append(-1.0 if any(f"_{t}_" in n for t in ("roll", "yaw")) else 1.0)
-        self.perm, self.sign = np.asarray(perm), np.asarray(sign, np.float32)
+        if meta is not None and "mirror_perm" in meta and "mirror_sign" in meta:
+            self.perm = np.asarray(meta["mirror_perm"], dtype=np.int64)
+            self.sign = np.asarray(meta["mirror_sign"], dtype=np.float32)
+        elif mj_model is not None:
+            self.perm, self.sign = sym.infer_mirror_from_model(mj_model, names)
+        else:
+            perm, sign = [], []
+            for n in names:
+                partner = n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+                perm.append(names.index(partner))
+                sign.append(-1.0 if any(f"_{t}_" in n for t in ("roll", "yaw")) else 1.0)
+            self.perm, self.sign = np.asarray(perm), np.asarray(sign, np.float32)
         self.M = np.asarray([1.0, -1.0, 1.0], np.float32)
         self.layout = layout
 
@@ -141,19 +152,22 @@ class XMimic:
         nets.MM_OUT = jnp.bfloat16  # torch-autocast matmul outputs (see nets.MM_OUT)
         nets.configure(c)  # TRACK NN: activations
         nabla_fast.configure(c)  # TRACK PHYSICS: --nabla_hull, --nabla_defer (before the first Sim)
-        self.mj_model, self.meta = load_model()
+        self.mj_model, self.meta = load_model(trust_xml=bool(c.trust_xml))
         assert c.njmax > 0, "--njmax must be positive (BlinkMimic: 500)"
         self.meta["sim"]["njmax"] = c.njmax
         meta = self.meta
         self.J = J = len(meta["joint_names"])
         self.kin = Kinematics(meta)
         feet = [meta["tracked_bodies"].index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
+        track_prev2 = (c.w_action_jerk != 0.0) or (c.delay_max_substeps > 0)
         self.sim = Sim(self.mj_model, meta, c.num_envs, None, gamma=c.gamma, fail_reset=c.fail_reset, physics=c.physics,
-                       nabla_iters=c.nabla_iters, max_episode_steps=c.max_episode_steps)
+                       nabla_iters=c.nabla_iters, max_episode_steps=c.max_episode_steps, settled_starts=c.settled_starts,
+                       delay_max_substeps=c.delay_max_substeps, speed_limit=c.speed_limit, dr_pd=c.dr_pd, track_prev2=track_prev2)
         self.sim.owner = self  # PROBE generation 9: the reset rule reads its options through self.cfg at trace time
         self.layout = self.sim.layout
-        self.mdp = MDP(self.kin, meta["default_joint_pos"], feet, self.layout.dim)
+        self.mdp = MDP(self.kin, meta["default_joint_pos"], feet, self.layout.dim, obs_mode=c.obs_mode)
         self.sim.mdp = self.mdp
+        self.self_col = SelfCollision(self.mj_model, meta) if c.w_self_col != 0.0 else None
         self.sim.set_physics(c.phys_call, c.phys_graph, c.phys_fuse, c.phys_dense, cull=c.phys_cull)
         self.motion = load_motion(c.motion_dir, self.kin, feet)
         if "goaltab" in os.environ.get("XMIMIC_FAST_OPTS", "").split(","):  # every goal as one row gather (Motion.with_goal_tab)
@@ -164,7 +178,7 @@ class XMimic:
         self.wm_in = inv_dim(J) + J + self.layout.dim
         self.wm_out = 12 + 2 * J
         self.ref = (GOAL_Q_OFFSET, np.asarray(meta["default_joint_pos"], np.float32), np.asarray(meta["action_scale"], np.float32))
-        self.mirror = Mirror(meta["joint_names"], self.layout)
+        self.mirror = Mirror(meta["joint_names"], self.layout, meta=meta, mj_model=self.mj_model)
         self.sym = sym.build(self) if (c.pi_sym or c.wm_sym) else None  # TRACK NN: mirror maps of the tied networks
         self.err_floor = np.concatenate([np.full((n,), v, np.float32) for n, v in ERR_FLOOR_PARTS]
                                         + [np.full((J,), 3e-3, np.float32), np.full((J,), 5e-2, np.float32)])  # fmt: skip
@@ -173,7 +187,7 @@ class XMimic:
         self.make_probe_tiles()
         if self.probes:
             self.penv = Sim(self.mj_model, meta, self.P, self.mdp, eval_mode=True, gamma=c.gamma, physics=c.probe_physics,
-                            nabla_iters=c.nabla_iters)
+                            nabla_iters=c.nabla_iters, settled_starts=c.settled_starts)
             self.penv.set_physics(c.phys_call, c.phys_graph, c.phys_fuse, c.phys_dense, cull=c.phys_cull)
 
     def make_probe_tiles(self):
@@ -213,8 +227,13 @@ class XMimic:
                 wm = sym.proj_tree(wm, self.sym["wm"], init=True)
         self.pi_mask = {"enc": nets.muon_mask(pi["enc"]), "dec": nets.muon_mask(pi["dec"])}
         self.wm_mask = {"net": nets.muon_mask(wm["net"])}
-        self.critic_mask = jax.tree.map(lambda _: False, critic)
-        buf = rb.init(c.buffer_steps, c.num_envs, state_dim(J), J, self.layout.dim)
+        self.critic_mask = {"net": nets.muon_mask(critic["net"])} if self.cfg.critic_muon else jax.tree.map(lambda _: False, critic)
+        buf_extra = {}
+        if self.sim.track_prev2:
+            buf_extra["a_prev2"] = ((J,), jnp.float32)
+        if self.sim.delay_max_substeps > 0:
+            buf_extra["delay_sub"] = ((), jnp.int32)
+        buf = rb.init(c.buffer_steps, c.num_envs, state_dim(J), J, self.layout.dim, extra=buf_extra or None)
         carry = {
             "env": env, "obs_hist": jnp.zeros((c.num_envs, c.hist, self.obs_dim)), "buf": buf,
             "pi": pi, "pi_b": pi_b, "avg": jax.tree.map(jnp.copy, (pi, pi_b)), "avg_n": jnp.zeros((), jnp.int32),
@@ -421,6 +440,13 @@ class XMimic:
         start, h = self.sample_valid_starts(motion, buf, k_s, self.cfg.pi_batch)
         return start, mdp.add_noise(k_n, mdp.obs(motion, unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"]))
 
+    def _ema_decay(self, avg_n):
+        c = self.cfg
+        if c.pi_ema_warm <= 0.0:
+            return c.pi_ema
+        t = avg_n.astype(jnp.float32)
+        return jnp.minimum(c.pi_ema, (1.0 + t) / (c.pi_ema_warm + t))
+
     def policy_update(self, consts, carry, key, lr, pi_lr, batch=None):
         """BPTT policy update, policy EMA, then the critic phase. ``batch`` = (starts, o_hist0) sampled elsewhere (the
         multi-GPU learners get it from the actor); otherwise it is sampled from carry["buf"]."""
@@ -437,7 +463,7 @@ class XMimic:
         finite = jnp.isfinite(gn)  # a non-finite update is skipped (BlinkMimic --no_sync)
         grads = jax.tree.map(lambda g: jnp.where(finite, g, 0.0), grads)
         pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite, unit=c.pi_unit)
-        avg = optim.ema(carry["avg"], (pi, carry["pi_b"]), c.pi_ema, carry["avg_n"] == 0)
+        avg = optim.ema(carry["avg"], (pi, carry["pi_b"]), self._ema_decay(carry["avg_n"]), carry["avg_n"] == 0)
         # critic: GAE(lambda) targets over the imagined transitions, then epochs x minibatches of MSE regression
         sg = jax.lax.stop_gradient
         S_c = tuple(jnp.concatenate((sg(aux["S0"][i])[None], sg(aux["S_all"][i])), 0) for i in range(6))
@@ -474,9 +500,14 @@ class XMimic:
                 "opt_v": opt_v, "nonfinite": carry["nonfinite"] + (~finite).astype(jnp.int32)}, stats  # fmt: skip
 
     # ------------------------------------------------------------------ learning-rate schedule
-    def wm_lr(self, lr):
-        """World-model rate (TRACK SCALE). With the default 1.0 the program is the published one."""
-        return lr if self.cfg.wm_lr_mult == 1.0 else lr * self.cfg.wm_lr_mult
+    def wm_lr(self, lr, it=None):
+        """World-model rate (TRACK SCALE), with optional linear decay from wm_lr_mult to wm_lr_mult * wm_lr_end."""
+        c = self.cfg
+        base = lr if c.wm_lr_mult == 1.0 else lr * c.wm_lr_mult
+        if c.wm_lr_end == 1.0 or it is None:
+            return base
+        x = jnp.clip((it.astype(jnp.float32) - float(c.wm_decay_at)) / float(max(c.wm_decay_len, 1)), 0.0, 1.0)
+        return base * (1.0 + (c.wm_lr_end - 1.0) * x)
 
     def critic_lr(self, lr):
         """Critic rate (TRACK SCALE). With the default 1.0 the program is the published one."""
@@ -491,17 +522,18 @@ class XMimic:
     def pi_mult(self, it, decay_at):
         """The policy LR multiplier: pi_lr_mult until the decay trigger, then a linear ramp down to 1."""
         c = self.cfg
-        ramp = c.pi_lr_mult + (1.0 - c.pi_lr_mult) * jnp.minimum(1.0, (it - decay_at) / max(c.lr_decay_len, 1))
+        ramp = c.pi_lr_mult + (1.0 - c.pi_lr_mult) * jnp.clip((it - decay_at) / max(c.lr_decay_len, 1), 0.0, 1.0)
         return jnp.where(decay_at >= 0, ramp, c.pi_lr_mult)
 
     def decay_tick(self, carry, it, cstats):
-        """BlinkMimic's LR-decay trigger at the end of each log interval (it + 1 a multiple of log_every): the mean normalized
+        """LR-decay trigger at the end of a decision window (by default the logging interval): the mean normalized
         return of the episodes finished in the interval reaches lr_decay_ret, or iteration lr_decay_by is reached. The new
         decay_at applies from the next iteration on, as when BlinkMimic's host loop sets it between intervals."""
         c = self.cfg
         nd, rs = carry["dec_nd"] + cstats["n_done"], carry["dec_rs"] + cstats["ep_ret_norm_sum"]
         it1 = it + 1
-        end = it1 % c.log_every == 0
+        interval = c.lr_decay_interval if c.lr_decay_interval > 0 else c.log_every
+        end = it1 % interval == 0
         hit = (nd > 0) & (rs / jnp.maximum(nd, 1.0) >= c.lr_decay_ret)
         if c.lr_decay_by > 0:
             hit = hit | (it1 >= c.lr_decay_by)
@@ -617,7 +649,7 @@ class XMimic:
             carry = self.eprobe_tick(consts, carry, it, k_e)
         carry, cstats = self.collect(consts, carry, k_c, n)
         carry = self.decay_tick(carry, it, cstats)
-        carry, wstats = self.wm_updates(carry, k_w, self.wm_lr(lr))
+        carry, wstats = self.wm_updates(carry, k_w, self.wm_lr(lr, it))
         carry, pstats = self.policy_update(consts, carry, k_p, self.critic_lr(lr), pi_lr)
         stats = {"wm": wstats["wm"][-1], "wm8": wstats["wm8"][-1], **pstats, "n_coll": jnp.asarray(n, jnp.float32),
                  **cstats, "lr": lr, "pi_lr": pi_lr, "decay_at": carry["decay_at"].astype(jnp.float32),

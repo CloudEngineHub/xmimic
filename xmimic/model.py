@@ -22,8 +22,12 @@ def load_meta(path: Path = ASSETS) -> dict:
     return json.loads((path / "meta.json").read_text())
 
 
-def load_model(path: Path = ASSETS) -> tuple[mujoco.MjModel, dict]:
-    """(MjModel with BlinkMimic's solver options and exact parameter values, metadata)."""
+def load_model(path: Path = ASSETS, trust_xml: bool = False) -> tuple[mujoco.MjModel, dict]:
+    """(MjModel with BlinkMimic's solver options and exact parameter values, metadata).
+
+    Guards against silent mismatches between ``scene.xml`` and ``meta["exact"]`` (e.g., if PD gains or masses are
+    edited in ``scene.xml`` without regenerating ``meta.json``). Pass ``trust_xml=True`` to keep XML values as-is.
+    """
     if not (path / "assets" / "meshes").is_dir():
         raise FileNotFoundError(f"G1 meshes not found in {path / 'assets' / 'meshes'}: run tools/download_data.sh first")
     meta = load_meta(path)
@@ -39,6 +43,15 @@ def load_model(path: Path = ASSETS) -> tuple[mujoco.MjModel, dict]:
     m.opt.ls_tolerance = s["ls_tolerance"]
     m.opt.ccd_iterations = s["ccd_iterations"]
     m.opt.impratio = s["impratio"]
-    for field, value in meta["exact"].items():
-        getattr(m, field)[:] = np.asarray(value, dtype=np.float64).reshape(getattr(m, field).shape)
+    if not trust_xml:
+        for field, value in meta["exact"].items():
+            cur = np.asarray(getattr(m, field), dtype=np.float64)
+            exact = np.asarray(value, dtype=np.float64).reshape(cur.shape)
+            if not np.allclose(cur, exact, rtol=1e-4, atol=1e-4):
+                diff = float(np.abs(cur - exact).max())
+                raise ValueError(
+                    f"scene.xml and meta.json['exact']['{field}'] disagree (max diff {diff:.3e} > 1e-4). "
+                    "Regenerate meta.json after editing scene.xml, or pass --trust_xml 1 to use XML values."
+                )
+            getattr(m, field)[:] = exact
     return m, meta

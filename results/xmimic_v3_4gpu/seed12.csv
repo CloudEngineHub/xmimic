@@ -1,0 +1,10 @@
+iteration,train_wall_h,norm_return,n_failed,failed
+400,0.001064,0.772699,2.50,dance1_subject1|dance2_subject4|jumps1_subject2
+500,0.001295,0.802838,1.75,dance1_subject1|jumps1_subject2
+600,0.001526,0.821482,0.00,
+700,0.001756,0.825468,0.50,fallAndGetUp2_subject3
+800,0.001987,0.835117,0.00,
+900,0.002217,0.839331,0.00,
+1000,0.002448,0.843233,0.00,
+1100,0.002679,0.848250,0.25,jumps1_subject2
+1150,0.002794,0.848499,0.00,

@@ -99,6 +99,21 @@ class XiLayout:
 
 FAIL_LEAD_MAX = 10  # PROBE generation 10: the largest --fail_lead (static loop length)
 
+def delay_blend(delay_sub, a, a_prev, a_prev2):
+    """Exact substep-averaged effective action for delay_sub in 0..2*DECIMATION (differentiable in BPTT)."""
+    d = delay_sub.astype(jnp.float32)[..., None] / float(DECIMATION)
+    w0 = jnp.clip(1.0 - d, 0.0, 1.0)
+    w2 = jnp.clip(d - 1.0, 0.0, 1.0)
+    w1 = 1.0 - w0 - w2
+    return w0 * a + w1 * a_prev + w2 * a_prev2
+
+
+def _motor_vmax(effort: np.ndarray) -> np.ndarray:
+    """Default no-load angular speeds (rad/s) by motor torque class (Unitree G1 PMSM actuators)."""
+    e = np.asarray(effort, dtype=np.float32)
+    return np.where(e >= 120.0, 20.0, np.where(e >= 70.0, 32.0, np.where(e >= 20.0, 37.0, 22.0))).astype(np.float32)
+
+
 class Sim:
     """``num_envs`` G1 worlds stepped together at 50 Hz (4 physics substeps of 5 ms per control step).
 
@@ -107,7 +122,8 @@ class Sim:
 
     def __init__(self, mj_model, meta: dict, num_envs: int, mdp, eval_mode: bool = False, gamma: float = 0.99,
                  max_episode_steps: int = 500, fail_reset: float = 0.0, device=None, physics: str = "mjwarp",
-                 nabla_iters: int = 100):  # fmt: skip
+                 nabla_iters: int = 100, settled_starts: int = 0, delay_max_substeps: int = 0, speed_limit: int = 0,
+                 dr_pd: float = 0.0, track_prev2: bool = False):  # fmt: skip
         from warp import JaxCallableGraphMode
 
         self.m, self.meta, self.N, self.mdp = mj_model, meta, num_envs, mdp
@@ -115,6 +131,12 @@ class Sim:
         self.gamma, self.fail_reset = gamma, fail_reset
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.owner = None  # the trainer (PROBE generation 9): its cfg is read at trace time by _c
+        self.settled_starts = bool(settled_starts)
+        self.delay_max_substeps = 0 if eval_mode else int(delay_max_substeps)
+        self.speed_limit = bool(speed_limit)
+        self.dr_pd = 0.0 if eval_mode else float(dr_pd)
+        self.track_prev2 = bool(track_prev2) or self.delay_max_substeps > 0
+        self.substep_act = (self.delay_max_substeps > 0) or self.speed_limit or (self.dr_pd > 0.0)
         self.J = len(meta["joint_names"])
         self.layout = XiLayout(meta)
         self.qadr = np.asarray(meta["qpos_adr"])
@@ -123,7 +145,12 @@ class Sim:
         self.fq, self.fd = meta["free_qpos_adr"], meta["free_dof_adr"]
         self.default_q = np.asarray(meta["default_joint_pos"], np.float32)
         self.alpha = np.asarray(meta["action_scale"], np.float32)
+        self.kp = np.asarray(mj_model.actuator_gainprm[self.act, 0], np.float32)
+        self.kd = np.asarray(-mj_model.actuator_biasprm[self.act, 2], np.float32)
+        self.effort = np.asarray(mj_model.actuator_forcerange[self.act, 1], np.float32)
+        self.vmax = np.asarray(meta["motor_vmax"], np.float32) if "motor_vmax" in meta else _motor_vmax(self.effort)
         self.robot_geoms = np.asarray(meta["robot_geom_ids"])
+        self.ground_geoms = np.asarray(meta.get("ground_geom_ids", []))
         self.com_body = meta["com_body_id"]
         self.com_range = np.asarray(meta["com_range"], np.float32)
         dr = meta["dr"]
@@ -189,14 +216,41 @@ class Sim:
         self.nb_info = jax_ffi.init(model=m, foot_pairs=list(range(m.npair)), com_body=name, max_contacts=64, max_rows=320)
         self.nb_step = jax_ffi.step
 
-    def physics_nabla(self, data, target, xi):
-        """One control step of every world in NablaEngine. Friction: MuJoCo takes the larger friction of a contact pair and
-        the plane has 1.0, so the pair friction is max(robot friction, 1)."""
+    def _substep_ctrl(self, q, qd, target, kp_s, kd_s):
+        """Convert desired joint target + optional PD DR & asymmetric DC motor torque-speed roll-off into an equivalent
+        ctrl input for MuJoCo/Nabla's fixed (kp, kd) affine position actuator."""
+        tau = (kp_s * self.kp) * (target - q) - (kd_s * self.kd) * qd
+        if self.speed_limit:
+            vspan = 0.5 * self.vmax
+            lim_hi = self.effort * jnp.clip((self.vmax - qd) / vspan, 0.0, 1.0)
+            lim_lo = -self.effort * jnp.clip((self.vmax + qd) / vspan, 0.0, 1.0)
+            tau = jnp.clip(tau, lim_lo, lim_hi)
+        else:
+            tau = jnp.clip(tau, -self.effort, self.effort)
+        return q + (tau + self.kd * qd) / jnp.maximum(self.kp, 1e-6)
+
+    def physics_nabla(self, data, target, xi, a_seq=None, delay_sub=None, kp_s=None, kd_s=None):
+        """One control step of every world in NablaEngine. When substep_act is False (default), runs ONE FFI call with
+        substeps=DECIMATION (zero overhead). When substep delay, speed_limit or dr_pd is active, steps substep-by-substep."""
         L = self.layout
-        ctrl = _set_cols(data.ctrl, [(self.act, target)])
-        fric = jnp.maximum(xi[:, L.friction.start], 1.0)
+        fric = xi[:, L.friction.start] if self.dr_pd > 0.0 else jnp.maximum(xi[:, L.friction.start], 1.0)
         com = xi[:, L.com] * self.nb_com_scale
-        q, v, w = self.nb_step(data.qpos, data.qvel, data.qacc_warmstart, ctrl, fric, com, iterations=self.nb_iters, substeps=DECIMATION)
+        if not self.substep_act:
+            ctrl = _set_cols(data.ctrl, [(self.act, target)])
+            q, v, w = self.nb_step(data.qpos, data.qvel, data.qacc_warmstart, ctrl, fric, com, iterations=self.nb_iters, substeps=DECIMATION)
+            return data.replace(qpos=q, qvel=v, qacc_warmstart=w, ctrl=ctrl, time=data.time + DECIMATION * self.m.opt.timestep)
+        a_cur, a_p1, a_p2 = a_seq
+        dq0 = xi[:, L.joint_offset]
+        q, v, w, ctrl = data.qpos, data.qvel, data.qacc_warmstart, data.ctrl
+        for sub in range(DECIMATION):
+            if self.delay_max_substeps > 0:
+                a_sub = jnp.where(delay_sub[:, None] <= sub, a_cur, jnp.where(delay_sub[:, None] <= sub + DECIMATION, a_p1, a_p2))
+                tgt_sub = self.default_q + dq0 + self.alpha * a_sub
+            else:
+                tgt_sub = target
+            c_sub = self._substep_ctrl(q[:, self.qadr], v[:, self.dadr], tgt_sub, kp_s, kd_s)
+            ctrl = _set_cols(ctrl, [(self.act, c_sub)])
+            q, v, w = self.nb_step(q, v, w, ctrl, fric, com, iterations=self.nb_iters, substeps=1)
         return data.replace(qpos=q, qvel=v, qacc_warmstart=w, ctrl=ctrl, time=data.time + DECIMATION * self.m.opt.timestep)
 
     def _c(self, name, default):
@@ -231,12 +285,14 @@ class Sim:
             fric = jnp.ones((N, 1))
             com = jnp.zeros((N, 3))
         else:
-            lo, hi = self.meta["dr"]["friction_range"]
+            lo, hi = (0.4, 1.25) if self.dr_pd > 0.0 else self.meta["dr"]["friction_range"]
             fric = jax.random.uniform(kf, (N, 1), minval=lo, maxval=hi)
             com = jax.random.uniform(kc, (N, 3), minval=self.com_range[:, 0], maxval=self.com_range[:, 1])
         xi = xi.at[:, L.friction].set(fric).at[:, L.com].set(com)
         fr = jnp.broadcast_to(self.mx.geom_friction, (N,) + self.mx.geom_friction.shape)
         fr = fr.at[:, self.robot_geoms, 0].set(fric)
+        if self.dr_pd > 0.0 and len(self.ground_geoms) > 0:
+            fr = fr.at[:, self.ground_geoms, 0].set(fric)
         ip = jnp.broadcast_to(self.mx.body_ipos, (N,) + self.mx.body_ipos.shape)
         ip = ip.at[:, self.com_body].add(com)
         model_b = self.mx.replace(geom_friction=fr, body_ipos=ip)
@@ -256,6 +312,13 @@ class Sim:
             "focus_q": jnp.full(nb, 1.0 / nb, jnp.float32), "focus_share": jnp.zeros((), jnp.float32),
             "done_eval": jnp.zeros(N, bool), "failed_eval": jnp.zeros(N, bool),
         }  # fmt: skip
+        if self.track_prev2:
+            st["a_prev2"] = jnp.zeros((N, self.J), jnp.float32)
+        if self.delay_max_substeps > 0:
+            st["delay_sub"] = jnp.zeros(N, jnp.int32)
+        if self.dr_pd > 0.0:
+            st["kp_s"] = jnp.ones((N, self.J), jnp.float32)
+            st["kd_s"] = jnp.ones((N, self.J), jnp.float32)
         prev = np.arange(nb) - 1
         bin_clip = np.asarray(motion.bin_clip)
         self.bin_prev = np.asarray(np.where((prev >= 0) & (bin_clip[np.maximum(prev, 0)] == bin_clip), prev, prev + 1))
@@ -319,14 +382,16 @@ class Sim:
         G_max = MAX_STEP_REWARD / (1 - self.gamma)
         uni, sw, temp = self._c("reset_uni", 0.5), self._c("reset_soft", 0.4), self._c("reset_temp", 25.0)
         sk = self._c("soft_k", 0.0)  # TRACK-SCALE (SCALE_02): k > 0 = the low-return part by the standard score
-        if all(isinstance(x, float) for x in (uni, sw, temp, sk)) and (uni, sw, temp, sk) == (0.5, 0.4, 25.0, 0.0):  # the published mixture
+        ksq = self._c("reset_keep_sq", 0)
+        if all(isinstance(x, float) for x in (uni, sw, temp, sk)) and (uni, sw, temp, sk) == (0.5, 0.4, 25.0, 0.0) and not ksq:  # the published mixture
             soft = jax.nn.softmax(-25.0 * st["bin_G"] / G_max)
             w_avg = jnp.where(gate, st["bin_w_avg"] * 0.999 + 0.001 * soft, st["bin_w_avg"])
             probs = 0.5 / nb + 0.4 * soft + 0.1 * w_avg / w_avg.sum()
         else:  # PROBE generation 9: the same mixture with other shares or another sharpness
             soft = self.soft_part(st, temp, G_max, sk)
-            w_avg = jnp.where(gate, st["bin_w_avg"] * 0.999 + 0.001 * soft, st["bin_w_avg"])
-            probs = uni / nb + sw * soft + (1.0 - uni - sw) * w_avg / w_avg.sum()
+            keep_upd = (soft * soft) if ksq else soft
+            w_avg = jnp.where(gate, st["bin_w_avg"] * 0.999 + 0.001 * keep_upd, st["bin_w_avg"])
+            probs = uni / nb + sw * soft + (1.0 - uni - sw) * w_avg / jnp.maximum(w_avg.sum(), 1e-12)
         ds = self._c("def_share", 0.0)
         if not (isinstance(ds, float) and ds == 0.0) and getattr(self, "bin_iclip", None) is not None:
             # PROBE generation 11: bins where the policy tracks worse than the mean, in the evaluator's measure
@@ -422,10 +487,23 @@ class Sim:
             L = self.layout
             new = (2 * jax.random.uniform(ks[7], (N, J)) - 1) * L.offset_half
             xi = xi.at[:, L.joint_offset].set(jnp.where(d1, new, xi[:, L.joint_offset]))
-        return {**st, "data": data, "xi": xi, "bin_w_avg": w_avg,
-                "f": jnp.where(d, frames, st["f"]), "ep_step": jnp.where(d, 0, st["ep_step"]),
-                "a_prev": jnp.where(d1, 0.0, st["a_prev"]), "start_bin": jnp.where(d, bins, st["start_bin"]),
-                "ep_disc_ret": jnp.where(d, 0.0, st["ep_disc_ret"]), "ep_ret": jnp.where(d, 0.0, st["ep_ret"])}  # fmt: skip
+        a_init = (q - self.default_q - xi[:, self.layout.joint_offset]) / self.alpha if self.settled_starts else 0.0
+        out = {**st, "data": data, "xi": xi, "bin_w_avg": w_avg,
+               "f": jnp.where(d, frames, st["f"]), "ep_step": jnp.where(d, 0, st["ep_step"]),
+               "a_prev": jnp.where(d1, a_init, st["a_prev"]), "start_bin": jnp.where(d, bins, st["start_bin"]),
+               "ep_disc_ret": jnp.where(d, 0.0, st["ep_disc_ret"]), "ep_ret": jnp.where(d, 0.0, st["ep_ret"])}  # fmt: skip
+        if self.track_prev2:
+            out["a_prev2"] = jnp.where(d1, a_init, st["a_prev2"])
+        if self.delay_max_substeps > 0:
+            kd_sub = jax.random.fold_in(key, 701)
+            dsub = jax.random.randint(kd_sub, (N,), 0, self.delay_max_substeps + 1)
+            out["delay_sub"] = jnp.where(d, dsub, st["delay_sub"])
+        if self.dr_pd > 0.0:
+            kkp, kkd = jax.random.split(jax.random.fold_in(key, 703))
+            lo, hi = 1.0 - self.dr_pd, 1.0 + self.dr_pd
+            out["kp_s"] = jnp.where(d1, jax.random.uniform(kkp, (N, J), minval=lo, maxval=hi), st["kp_s"])
+            out["kd_s"] = jnp.where(d1, jax.random.uniform(kkd, (N, J), minval=lo, maxval=hi), st["kd_s"])
+        return out
 
     # ------------------------------------------------------------------ step
     thin = None  # set_physics("thin"): MuJoCo Warp called directly, one Warp call per control step (xmimic/thin.py)
@@ -441,9 +519,9 @@ class Sim:
             device = device if device is not None else jax.devices()[0]
             self.thin = ThinPhysics(self.m, self.meta, self.N, device, DECIMATION, graph=graph, fuse=fuse, dense=dense, cull=cull)
 
-    def physics(self, model_b, data, target):
+    def physics(self, model_b, data, target, xi=None, a_seq=None, delay_sub=None, kp_s=None, kd_s=None):
         """PD targets in, 4 physics substeps per world (per-world friction and CoM through the batched model)."""
-        if self.thin is not None:
+        if self.thin is not None and not self.substep_act:
             ctrl = data.ctrl.at[:, self.act].set(target)
             q, v, w = self.thin.call(data.qpos, data.qvel, data.qacc_warmstart, ctrl, model_b.geom_friction, model_b.body_ipos)
             t = data.time
@@ -451,11 +529,29 @@ class Sim:
                 t = t + self.m.opt.timestep
             return data.replace(qpos=q, qvel=v, qacc_warmstart=w, ctrl=ctrl, time=t)
 
-        def one(model, d, tgt):
-            d = d.replace(ctrl=d.ctrl.at[self.act].set(tgt))
-            return jax.lax.fori_loop(0, DECIMATION, lambda _, dd: mjx.step(model, dd), d)
+        if not self.substep_act:
+            def one(model, d, tgt):
+                d = d.replace(ctrl=d.ctrl.at[self.act].set(tgt))
+                return jax.lax.fori_loop(0, DECIMATION, lambda _, dd: mjx.step(model, dd), d)
 
-        return jax.vmap(one, in_axes=(self.model_axes, 0, 0))(model_b, data, target)
+            return jax.vmap(one, in_axes=(self.model_axes, 0, 0))(model_b, data, target)
+
+        a_cur, a_p1, a_p2 = a_seq
+        dq0 = xi[:, self.layout.joint_offset]
+
+        def step_one_sub(d_all, sub):
+            if self.delay_max_substeps > 0:
+                a_sub = jnp.where(delay_sub[:, None] <= sub, a_cur, jnp.where(delay_sub[:, None] <= sub + DECIMATION, a_p1, a_p2))
+                tgt_sub = self.default_q + dq0 + self.alpha * a_sub
+            else:
+                tgt_sub = target
+            c_sub = self._substep_ctrl(d_all.qpos[:, self.qadr], d_all.qvel[:, self.dadr], tgt_sub, kp_s, kd_s)
+            return jax.vmap(lambda m_, d_, c_: mjx.step(m_, d_.replace(ctrl=d_.ctrl.at[self.act].set(c_))),
+                            in_axes=(self.model_axes, 0, 0))(model_b, d_all, c_sub)
+
+        for sub in range(DECIMATION):
+            data = step_one_sub(data, sub)
+        return data
 
     def observe(self, motion, st, key=None):
         o = self.mdp.obs(motion, self.state(st["data"]), st["a_prev"], st["xi"], st["f"])
@@ -466,13 +562,25 @@ class Sim:
         S = self.state(st["data"])
         f, xi, a_prev, ep_step = st["f"], st["xi"], st["a_prev"], st["ep_step"]
         target = self.default_q + xi[:, self.layout.joint_offset] + self.alpha * a
-        data = self.physics_nabla(st["data"], target, xi) if self.physics_kind == "nabla" else self.physics(model_b, st["data"], target)
+        if self.substep_act:
+            a_p2 = st["a_prev2"] if self.track_prev2 else a_prev
+            dsub = st["delay_sub"] if self.delay_max_substeps > 0 else jnp.zeros(a.shape[0], jnp.int32)
+            kp_s = st["kp_s"] if self.dr_pd > 0.0 else 1.0
+            kd_s = st["kd_s"] if self.dr_pd > 0.0 else 1.0
+            if self.physics_kind == "nabla":
+                data = self.physics_nabla(st["data"], target, xi, a_seq=(a, a_prev, a_p2), delay_sub=dsub, kp_s=kp_s, kd_s=kd_s)
+            else:
+                data = self.physics(model_b, st["data"], target, xi=xi, a_seq=(a, a_prev, a_p2), delay_sub=dsub, kp_s=kp_s, kd_s=kd_s)
+            a_eff = delay_blend(dsub, a, a_prev, a_p2) if self.delay_max_substeps > 0 else a
+        else:
+            data = self.physics_nabla(st["data"], target, xi) if self.physics_kind == "nabla" else self.physics(model_b, st["data"], target)
+            a_eff = a
         S1 = self.state(data)
         f1 = f + 1
         # lean (PROBE track, --eprobe_lean): no reward, for probe sweeps, which read only the termination
         if lean:
             r = jnp.zeros(a.shape[0], jnp.float32)
-        elif os.environ.get("XMIMIC_KIN_SOA", "0") == "1" and (self.eval_mode or self.N >= 3072):
+        elif self.mdp.obs_mode == "default" and os.environ.get("XMIMIC_KIN_SOA", "0") == "1" and (self.eval_mode or self.N >= 3072):
             # TRACK PHYSICS generation 14: one array per component and world.
             # A training simulator takes it from 3072 worlds on only: below, XLA cuts this graph into other kernels (the joint
             # gathers and the kinematic chain inside several of them) and the step is slower than with reward() (2048 worlds on
@@ -481,13 +589,19 @@ class Sim:
             r = self.mdp.reward_soa(motion, S1, f1, a, a_prev)
         else:
             r = self.mdp.reward(motion, S1, f1, a, a_prev)
-        term = self.mdp.termination(motion, S1, f1, rot=0.0 if self.eval_mode else self._c("term_rot", 0.0))  # TRACK XSLAYOUT: term_rot
+        term = self.mdp.termination(motion, S1, f1, rot=0.0 if (self.eval_mode or self.mdp.obs_mode == "tilt") else self._c("term_rot", 0.0))  # TRACK XSLAYOUT: term_rot
         timeout = (f1 >= motion.clip_end[motion.clip_id[f]]) | (ep_step + 1 >= self._cap())
         done = term | timeout
-        out = {"s": flatten_state(S), "a": a, "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r, "term": term,
+        out = {"s": flatten_state(S), "a": a_eff, "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r, "term": term,
                "done": done, "ep_step": ep_step, "xi": xi, "cut": done}  # fmt: skip
+        if self.track_prev2:
+            out["a_prev2"] = st["a_prev2"]
+        if self.delay_max_substeps > 0:
+            out["delay_sub"] = st["delay_sub"]
         st = {**st, "data": data, "f": f1, "ep_step": ep_step + 1, "a_prev": a,
               "ep_disc_ret": st["ep_disc_ret"] + self.gamma ** ep_step.astype(jnp.float32) * r, "ep_ret": st["ep_ret"] + r}  # fmt: skip
+        if self.track_prev2:
+            st["a_prev2"] = a_prev
         if self.eval_mode:
             st["failed_eval"] = st["failed_eval"] | (term & ~st["done_eval"])
             st["done_eval"] = st["done_eval"] | done

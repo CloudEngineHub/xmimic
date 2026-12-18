@@ -11,17 +11,37 @@ import jax
 import jax.numpy as jnp
 
 NS_COEFFS = (3.4445, -4.775, 2.0315)
+# Polar Express optimal quintic coefficients (Amsel et al. 2025) on [1e-2, 1] with safety divisor 1.01
+POLAR_COEFFS = (
+    (8.28721201814563, -23.595886519098837, 17.300387312530933),
+    (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+    (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+    (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+    (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+)
 
 
-def newton_schulz(G, steps: int = 5, eps: float = 1e-7):
+def _ns_coeffs(steps: int, polar: int):
+    if polar:
+        assert 1 <= steps <= len(POLAR_COEFFS), f"ns_polar=1 supports 1..{len(POLAR_COEFFS)} steps, got {steps}"
+        return POLAR_COEFFS[:steps]
+    return (NS_COEFFS,) * steps
+
+
+def newton_schulz(G, steps: int = 5, eps: float = 1e-7, polar: int = 0):
     """torch.optim._muon._zeropower_via_newtonschulz: quintic iteration in bf16 on the wide orientation of G."""
-    a, b, c = NS_COEFFS
     X = G.astype(jnp.bfloat16)
     tall = X.shape[0] > X.shape[1]
     if tall:
         X = X.T
-    X = X / jnp.maximum(jnp.linalg.norm(X.astype(jnp.float32)), eps).astype(jnp.bfloat16)
-    for _ in range(steps):
+    denom = jnp.maximum(jnp.linalg.norm(X.astype(jnp.float32)), eps)
+    if polar:
+        denom = denom * 1.02
+    X = X / denom.astype(jnp.bfloat16)
+    coeffs = _ns_coeffs(steps, polar)
+    for idx_s, (a, b, c) in enumerate(coeffs):
+        if polar and idx_s < len(coeffs) - 1:
+            a, b, c = a / 1.01, b / (1.01**3), c / (1.01**5)
         A = jnp.dot(X, X.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
         B = (b * A.astype(jnp.float32) + c * jnp.dot(A, A, preferred_element_type=jnp.float32)).astype(jnp.bfloat16)
         X = (a * X.astype(jnp.float32) + jnp.dot(B, X, preferred_element_type=jnp.float32)).astype(jnp.bfloat16)
@@ -42,7 +62,14 @@ def clip_by_global_norm(grads, max_norm: float):
     return jax.tree.map(lambda g: g * coef, grads), norm
 
 
-def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0):
+def _normuon(upd):
+    """NorMuon: equalize per-output-neuron RMS while preserving matrix Frobenius norm."""
+    rms_col = jnp.sqrt(jnp.mean(upd * upd, axis=0, keepdims=True) + 1e-12)
+    rms_all = jnp.sqrt(jnp.mean(upd * upd) + 1e-12)
+    return upd * (rms_all / rms_col)
+
+
+def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False):
     """One MuonAdam step (Adam only where mask is all False). lr may be a traced scalar."""
     b1, b2 = betas
     t = state["t"] + 1
@@ -51,7 +78,9 @@ def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, 
     def leaf(p, g, s, m):
         if m:
             buf = momentum * s["buf"] + (1 - momentum) * g
-            upd = newton_schulz(g + momentum * (buf - g)).astype(jnp.float32)
+            upd = newton_schulz(g + momentum * (buf - g), steps=ns_steps, polar=ns_polar).astype(jnp.float32)
+            if normuon:
+                upd = _normuon(upd)
             ratio = 0.2 * max(p.shape[0], p.shape[1]) ** 0.5
             p1 = p - lr * ratio * upd
             if unit:  # TRACK NN: back to the start norm of torch's default init, sqrt(out / 3)

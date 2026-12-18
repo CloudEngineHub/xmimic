@@ -10,19 +10,23 @@ import jax.numpy as jnp
 FIELDS = ("s", "s1", "a", "a_prev", "xi", "f", "ep_step", "cut")
 
 
-def init(T: int, N: int, sdim: int, J: int, xi_dim: int):
+def init(T: int, N: int, sdim: int, J: int, xi_dim: int, extra: dict | None = None):
     """An empty buffer of T steps for N worlds: states before and after, action, previous action, sim context, reference
-    frame, episode step and the episode-cut flag of every transition."""
+    frame, episode step and the episode-cut flag of every transition. Optional ``extra`` maps field -> (shape, dtype)."""
     z = lambda *shape, dt=jnp.float32: jnp.zeros((T, N) + shape, dt)  # noqa: E731
-    return {"s": z(sdim), "s1": z(sdim), "a": z(J), "a_prev": z(J), "xi": z(xi_dim), "f": z(dt=jnp.int32),
-            "ep_step": z(dt=jnp.int32), "cut": z(dt=bool), "ptr": jnp.zeros((), jnp.int32), "size": jnp.zeros((), jnp.int32)}  # fmt: skip
+    buf = {"s": z(sdim), "s1": z(sdim), "a": z(J), "a_prev": z(J), "xi": z(xi_dim), "f": z(dt=jnp.int32),
+           "ep_step": z(dt=jnp.int32), "cut": z(dt=bool), "ptr": jnp.zeros((), jnp.int32), "size": jnp.zeros((), jnp.int32)}  # fmt: skip
+    if extra:
+        for k, (sh, dt) in extra.items():
+            buf[k] = jnp.zeros((T, N) + sh, dt)
+    return buf
 
 
 def add(buf, tr):
     """Write one step of transitions (all worlds) at the write head."""
     T = buf["s"].shape[0]
     ptr = buf["ptr"]
-    out = {k: jax.lax.dynamic_update_index_in_dim(buf[k], tr[k].astype(buf[k].dtype), ptr, 0) for k in FIELDS}
+    out = {k: jax.lax.dynamic_update_index_in_dim(buf[k], tr[k].astype(buf[k].dtype), ptr, 0) for k in buf if k not in ("ptr", "size")}
     return {**out, "ptr": (ptr + 1) % T, "size": jnp.minimum(buf["size"] + 1, T)}
 
 
@@ -66,6 +70,7 @@ def sample_starts(buf, key, B: int, hist: int):
     back = jnp.minimum(back, age[:, None])
     hrows = _row(buf, age[:, None] - back)
     henv = env[:, None]
-    start = {k: buf[k][row, env] for k in ("s", "a_prev", "xi", "f")}
+    skeys = ("s", "a_prev", "xi", "f") + tuple(k for k in ("a_prev2", "delay_sub") if k in buf)
+    start = {k: buf[k][row, env] for k in skeys}
     hist_d = {k: buf[k][hrows, henv] for k in ("s", "a_prev", "xi", "f")}
     return start, hist_d

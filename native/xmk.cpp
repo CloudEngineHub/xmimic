@@ -28,10 +28,16 @@ static const char* KSRC = R"KS(
 typedef unsigned short u16; typedef unsigned int u32;
 __device__ __forceinline__ float bf2f(u16 v) { return __uint_as_float(((u32)v) << 16); }
 __device__ __forceinline__ u16 f2bf(float f) {  // round to nearest even, as XLA's convert
+#if __CUDA_ARCH__ >= 800
+  u16 r;
+  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(f));
+  return r;
+#else
   u32 x = __float_as_uint(f);
   if ((x & 0x7fffffffu) > 0x7f800000u) return (u16)((x >> 31) ? 0xffc0u : 0x7fc0u);
   x += 0x7fffu + ((x >> 16) & 1u);
   return (u16)(x >> 16);
+#endif
 }
 __device__ __forceinline__ float wsum(float v) {
   v += __shfl_xor_sync(0xffffffffu, v, 16); v += __shfl_xor_sync(0xffffffffu, v, 8); v += __shfl_xor_sync(0xffffffffu, v, 4);
@@ -108,14 +114,17 @@ extern "C" __global__ void xm_rms_silu_fwd(const u16* __restrict__ u, const floa
   const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5;
   const float invn = 1.0f / (float)N;
   float bj[8], gj[8], h[8];
+  #pragma unroll
   for (int c = 0; c < 8; ++c) { bj[c] = bd[tid + c * T]; gj[c] = g[tid + c * T]; }
   for (int k = 0; k < 2; ++k) {
     const int row = blockIdx.x * 2 + k;
     if (row >= B) break;
     const size_t base = (size_t)row * N + tid;
     float t = 0.f;
+    #pragma unroll
     for (int c = 0; c < 8; ++c) { h[c] = bf2f(u[base + c * T]) + bj[c]; t += h[c] * h[c]; }
     const float rs = rsqrtf(bsum(t, sh[k], lane, wid, nw) * invn + 1e-5f);
+    #pragma unroll
     for (int c = 0; c < 8; ++c) { const float y = h[c] * rs * gj[c]; a[base + c * T] = f2bf(y * xm_sigmoid(y)); }
     if (tid == 0) r[row] = rs;
   }
@@ -126,6 +135,7 @@ extern "C" __global__ void xm_rms_silu_bwd(const u16* __restrict__ da, const u16
   const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5;
   const float invn = 1.0f / (float)N;
   float bj[8], gj[8], xh[8], dx[8];
+  #pragma unroll
   for (int c = 0; c < 8; ++c) { bj[c] = bd[tid + c * T]; gj[c] = g[tid + c * T]; }
   for (int k = 0; k < 2; ++k) {
     const int row = blockIdx.x * 2 + k;
@@ -133,6 +143,7 @@ extern "C" __global__ void xm_rms_silu_bwd(const u16* __restrict__ da, const u16
     const size_t base = (size_t)row * N + tid;
     const float rs = r[row];
     float t = 0.f;
+    #pragma unroll
     for (int c = 0; c < 8; ++c) {
       xh[c] = (bf2f(u[base + c * T]) + bj[c]) * rs;
       const float y = xh[c] * gj[c], s = xm_sigmoid(y);
@@ -140,6 +151,7 @@ extern "C" __global__ void xm_rms_silu_bwd(const u16* __restrict__ da, const u16
       t += dx[c] * xh[c];
     }
     const float m2 = bsum(t, sh[k], lane, wid, nw) * invn;
+    #pragma unroll
     for (int c = 0; c < 8; ++c) dh[base + c * T] = f2bf(rs * (dx[c] - xh[c] * m2));
   }
 }
@@ -174,6 +186,7 @@ extern "C" __global__ void xm_rms_silu_bwdg(const u16* __restrict__ da, const u1
   const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5;
   const float invn = 1.0f / (float)N;
   float bj[8], gj[8], xh[8], dx[8], ag[8];
+  #pragma unroll
   for (int c = 0; c < 8; ++c) { bj[c] = bd[tid + c * T]; gj[c] = g[tid + c * T]; ag[c] = 0.f; }
   for (int k = 0; k < 2; ++k) {
     const int row = blockIdx.x * 2 + k;
@@ -181,6 +194,7 @@ extern "C" __global__ void xm_rms_silu_bwdg(const u16* __restrict__ da, const u1
     const size_t base = (size_t)row * N + tid;
     const float rs = r[row];
     float t = 0.f;
+    #pragma unroll
     for (int c = 0; c < 8; ++c) {
       xh[c] = (bf2f(u[base + c * T]) + bj[c]) * rs;
       const float y = xh[c] * gj[c], s = xm_sigmoid(y);
@@ -190,25 +204,275 @@ extern "C" __global__ void xm_rms_silu_bwdg(const u16* __restrict__ da, const u1
       t += dx[c] * xh[c];
     }
     const float m2 = bsum(t, sh[k], lane, wid, nw) * invn;
+    #pragma unroll
     for (int c = 0; c < 8; ++c) dh[base + c * T] = f2bf(rs * (dx[c] - xh[c] * m2));
   }
   float* p = scr + (size_t)blockIdx.x * N + tid;
+  #pragma unroll
   for (int c = 0; c < 8; ++c) p[c * T] = ag[c];
+}
+// 1-warp zero-sync variants for N == 512 (CPT=16, T=32, ZERO __shared__, ZERO __syncthreads): ~17% faster than 2-warp CPT=8.
+extern "C" __global__ void xm_rms_silu_fwd_w1(const u16* __restrict__ u, const float* __restrict__ bd, const float* __restrict__ g,
+    u16* __restrict__ a, float* __restrict__ r, int B) {
+  const int row = blockIdx.x;
+  if (row >= B) return;
+  const int tid = threadIdx.x;
+  const size_t base = (size_t)row * 512 + tid;
+  float h[16];
+  float t = 0.f;
+  #pragma unroll
+  for (int c = 0; c < 16; ++c) {
+    h[c] = bf2f(u[base + c * 32]) + bd[tid + c * 32];
+    t += h[c] * h[c];
+  }
+  const float rs = rsqrtf(wsum(t) * (1.0f / 512.0f) + 1e-5f);
+  #pragma unroll
+  for (int c = 0; c < 16; ++c) {
+    const float y = h[c] * rs * g[tid + c * 32];
+    a[base + c * 32] = f2bf(y * xm_sigmoid(y));
+  }
+  if (tid == 0) r[row] = rs;
+}
+extern "C" __global__ void xm_rms_silu_bwd_w1(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, int B) {
+  const int row = blockIdx.x;
+  if (row >= B) return;
+  const int tid = threadIdx.x;
+  const size_t base = (size_t)row * 512 + tid;
+  const float rs = r[row];
+  float xh[16], dx[16];
+  float t = 0.f;
+  #pragma unroll
+  for (int c = 0; c < 16; ++c) {
+    const float gj = g[tid + c * 32];
+    xh[c] = (bf2f(u[base + c * 32]) + bd[tid + c * 32]) * rs;
+    const float y = xh[c] * gj, s = xm_sigmoid(y);
+    dx[c] = bf2f(da[base + c * 32]) * (s + y * s * (1.0f - s)) * gj;
+    t += dx[c] * xh[c];
+  }
+  const float m2 = wsum(t) * (1.0f / 512.0f);
+  #pragma unroll
+  for (int c = 0; c < 16; ++c) dh[base + c * 32] = f2bf(rs * (dx[c] - xh[c] * m2));
+}
+extern "C" __global__ void xm_rms_silu_bwdg_w1(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, float* __restrict__ scr, int B) {
+  const int tid = threadIdx.x;
+  float bj[16], gj[16], xh[16], dx[16], ag[16];
+  #pragma unroll
+  for (int c = 0; c < 16; ++c) { bj[c] = bd[tid + c * 32]; gj[c] = g[tid + c * 32]; ag[c] = 0.f; }
+  for (int k = 0; k < 2; ++k) {
+    const int row = blockIdx.x * 2 + k;
+    if (row >= B) break;
+    const size_t base = (size_t)row * 512 + tid;
+    const float rs = r[row];
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      xh[c] = (bf2f(u[base + c * 32]) + bj[c]) * rs;
+      const float y = xh[c] * gj[c], s = xm_sigmoid(y);
+      const float dy = bf2f(da[base + c * 32]) * (s + y * s * (1.0f - s));
+      ag[c] += dy * xh[c];
+      dx[c] = dy * gj[c];
+      t += dx[c] * xh[c];
+    }
+    const float m2 = wsum(t) * (1.0f / 512.0f);
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) dh[base + c * 32] = f2bf(rs * (dx[c] - xh[c] * m2));
+  }
+  float* p = scr + (size_t)blockIdx.x * 512 + tid;
+  #pragma unroll
+  for (int c = 0; c < 16; ++c) p[c * 32] = ag[c];
+}
+// 1-warp zero-sync variants for N == 384 (CPT=12, T=32, ZERO __shared__, ZERO __syncthreads).
+extern "C" __global__ void xm_rms_silu_fwd_w1_384(const u16* __restrict__ u, const float* __restrict__ bd, const float* __restrict__ g,
+    u16* __restrict__ a, float* __restrict__ r, int B) {
+  const int row = blockIdx.x;
+  if (row >= B) return;
+  const int tid = threadIdx.x;
+  const size_t base = (size_t)row * 384 + tid;
+  float h[12];
+  float t = 0.f;
+  #pragma unroll
+  for (int c = 0; c < 12; ++c) { h[c] = bf2f(u[base + c * 32]) + bd[tid + c * 32]; t += h[c] * h[c]; }
+  const float rs = rsqrtf(wsum(t) * (1.0f / 384.0f) + 1e-5f);
+  #pragma unroll
+  for (int c = 0; c < 12; ++c) { const float y = h[c] * rs * g[tid + c * 32]; a[base + c * 32] = f2bf(y * xm_sigmoid(y)); }
+  if (tid == 0) r[row] = rs;
+}
+extern "C" __global__ void xm_rms_silu_bwd_w1_384(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, int B) {
+  const int row = blockIdx.x;
+  if (row >= B) return;
+  const int tid = threadIdx.x;
+  const size_t base = (size_t)row * 384 + tid;
+  const float rs = r[row];
+  float xh[12], dx[12];
+  float t = 0.f;
+  #pragma unroll
+  for (int c = 0; c < 12; ++c) {
+    const float gj = g[tid + c * 32];
+    xh[c] = (bf2f(u[base + c * 32]) + bd[tid + c * 32]) * rs;
+    const float y = xh[c] * gj, s = xm_sigmoid(y);
+    dx[c] = bf2f(da[base + c * 32]) * (s + y * s * (1.0f - s)) * gj;
+    t += dx[c] * xh[c];
+  }
+  const float m2 = wsum(t) * (1.0f / 384.0f);
+  #pragma unroll
+  for (int c = 0; c < 12; ++c) dh[base + c * 32] = f2bf(rs * (dx[c] - xh[c] * m2));
+}
+extern "C" __global__ void xm_rms_silu_bwdg_w1_384(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, float* __restrict__ scr, int B) {
+  const int tid = threadIdx.x;
+  float bj[12], gj[12], xh[12], dx[12], ag[12];
+  #pragma unroll
+  for (int c = 0; c < 12; ++c) { bj[c] = bd[tid + c * 32]; gj[c] = g[tid + c * 32]; ag[c] = 0.f; }
+  for (int k = 0; k < 2; ++k) {
+    const int row = blockIdx.x * 2 + k;
+    if (row >= B) break;
+    const size_t base = (size_t)row * 384 + tid;
+    const float rs = r[row];
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < 12; ++c) {
+      xh[c] = (bf2f(u[base + c * 32]) + bj[c]) * rs;
+      const float y = xh[c] * gj[c], s = xm_sigmoid(y);
+      const float dy = bf2f(da[base + c * 32]) * (s + y * s * (1.0f - s));
+      ag[c] += dy * xh[c];
+      dx[c] = dy * gj[c];
+      t += dx[c] * xh[c];
+    }
+    const float m2 = wsum(t) * (1.0f / 384.0f);
+    #pragma unroll
+    for (int c = 0; c < 12; ++c) dh[base + c * 32] = f2bf(rs * (dx[c] - xh[c] * m2));
+  }
+  float* p = scr + (size_t)blockIdx.x * 384 + tid;
+  #pragma unroll
+  for (int c = 0; c < 12; ++c) p[c * 32] = ag[c];
+}
+// Vectorized 128-bit uint4 (8 x bf16) RMSNorm+SiLU kernels (XMK_VEC8=1: RB=2, XMK_VEC8=2: RB=1 for fwd/bwd): 8x fewer LDG/STG instructions.
+__device__ __forceinline__ void ld_bf16x8(const u16* __restrict__ p, float out[8]) {
+  const uint4 v = *(const uint4*)p;
+  out[0] = bf2f((u16)(v.x & 0xffffu)); out[1] = bf2f((u16)(v.x >> 16));
+  out[2] = bf2f((u16)(v.y & 0xffffu)); out[3] = bf2f((u16)(v.y >> 16));
+  out[4] = bf2f((u16)(v.z & 0xffffu)); out[5] = bf2f((u16)(v.z >> 16));
+  out[6] = bf2f((u16)(v.w & 0xffffu)); out[7] = bf2f((u16)(v.w >> 16));
+}
+__device__ __forceinline__ void st_bf16x8(u16* __restrict__ p, const float in[8]) {
+  uint4 v;
+  v.x = (u32)f2bf(in[0]) | ((u32)f2bf(in[1]) << 16);
+  v.y = (u32)f2bf(in[2]) | ((u32)f2bf(in[3]) << 16);
+  v.z = (u32)f2bf(in[4]) | ((u32)f2bf(in[5]) << 16);
+  v.w = (u32)f2bf(in[6]) | ((u32)f2bf(in[7]) << 16);
+  *(uint4*)p = v;
+}
+__device__ __forceinline__ void ld_f32x8(const float* __restrict__ p, float out[8]) {
+  const float4 a = *(const float4*)p, b = *(const float4*)(p + 4);
+  out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+  out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+}
+__device__ __forceinline__ void st_f32x8(float* __restrict__ p, const float in[8]) {
+  float4 a = {in[0], in[1], in[2], in[3]}, b = {in[4], in[5], in[6], in[7]};
+  *(float4*)p = a;
+  *(float4*)(p + 4) = b;
+}
+extern "C" __global__ void xm_rms_silu_fwd_v8(const u16* __restrict__ u, const float* __restrict__ bd, const float* __restrict__ g,
+    u16* __restrict__ a, float* __restrict__ r, int B, int N, int RB) {
+  __shared__ float sh[2][32];
+  const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5, col0 = tid * 8;
+  const float invn = 1.0f / (float)N;
+  float bj[8], gj[8], h[8], o[8];
+  ld_f32x8(bd + col0, bj); ld_f32x8(g + col0, gj);
+  for (int k = 0; k < RB; ++k) {
+    const int row = blockIdx.x * RB + k;
+    if (row >= B) break;
+    ld_bf16x8(u + (size_t)row * N + col0, h);
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) { h[c] += bj[c]; t += h[c] * h[c]; }
+    const float rs = rsqrtf(bsum(t, sh[k], lane, wid, nw) * invn + 1e-5f);
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) { const float y = h[c] * rs * gj[c]; o[c] = y * xm_sigmoid(y); }
+    st_bf16x8(a + (size_t)row * N + col0, o);
+    if (tid == 0) r[row] = rs;
+  }
+}
+extern "C" __global__ void xm_rms_silu_bwd_v8(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, int B, int N, int RB) {
+  __shared__ float sh[2][32];
+  const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5, col0 = tid * 8;
+  const float invn = 1.0f / (float)N;
+  float bj[8], gj[8], uv[8], dv[8], xh[8], dx[8], o[8];
+  ld_f32x8(bd + col0, bj); ld_f32x8(g + col0, gj);
+  for (int k = 0; k < RB; ++k) {
+    const int row = blockIdx.x * RB + k;
+    if (row >= B) break;
+    const size_t off = (size_t)row * N + col0;
+    ld_bf16x8(u + off, uv); ld_bf16x8(da + off, dv);
+    const float rs = r[row];
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      xh[c] = (uv[c] + bj[c]) * rs;
+      const float y = xh[c] * gj[c], s = xm_sigmoid(y);
+      dx[c] = dv[c] * (s + y * s * (1.0f - s)) * gj[c];
+      t += dx[c] * xh[c];
+    }
+    const float m2 = bsum(t, sh[k], lane, wid, nw) * invn;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) o[c] = rs * (dx[c] - xh[c] * m2);
+    st_bf16x8(dh + off, o);
+  }
+}
+extern "C" __global__ void xm_rms_silu_bwdg_v8(const u16* __restrict__ da, const u16* __restrict__ u, const float* __restrict__ bd,
+    const float* __restrict__ g, const float* __restrict__ r, u16* __restrict__ dh, float* __restrict__ scr, int B, int N) {
+  __shared__ float sh[2][32];
+  const int T = N / 8, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = T >> 5, col0 = tid * 8;
+  const float invn = 1.0f / (float)N;
+  float bj[8], gj[8], uv[8], dv[8], xh[8], dx[8], ag[8], o[8];
+  ld_f32x8(bd + col0, bj); ld_f32x8(g + col0, gj);
+  #pragma unroll
+  for (int c = 0; c < 8; ++c) ag[c] = 0.f;
+  for (int k = 0; k < 2; ++k) {
+    const int row = blockIdx.x * 2 + k;
+    if (row >= B) break;
+    const size_t off = (size_t)row * N + col0;
+    ld_bf16x8(u + off, uv); ld_bf16x8(da + off, dv);
+    const float rs = r[row];
+    float t = 0.f;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      xh[c] = (uv[c] + bj[c]) * rs;
+      const float y = xh[c] * gj[c], s = xm_sigmoid(y);
+      const float dy = dv[c] * (s + y * s * (1.0f - s));
+      ag[c] += dy * xh[c];
+      dx[c] = dy * gj[c];
+      t += dx[c] * xh[c];
+    }
+    const float m2 = bsum(t, sh[k], lane, wid, nw) * invn;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) o[c] = rs * (dx[c] - xh[c] * m2);
+    st_bf16x8(dh + off, o);
+  }
+  st_f32x8(scr + (size_t)blockIdx.x * N + col0, ag);
 }
 )KS";
 
-struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd, rfwd, rbwd, rbwdg; };
+struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd, swmfwd, swmbwd, rfwd, rbwd, rbwdg, rfwd1, rbwd1, rbwdg1, rfwd384, rbwd384, rbwdg384, rfwdv8, rbwdv8, rbwdgv8; };
 static std::mutex MU;
 static std::map<CUcontext, Mod> MODS;
 static std::string PTX, PTX_STEP, ERR;
 
 // One NVRTC program per kernel text. The step kernels are built WITHOUT fused multiply-add (the fp32 rounding of XLA's own
 // kernels, same speed. XMK_FMAD=1 allows it). The LayerNorm kernel keeps the compiler default.
-static bool compile_one(const char* text, const char* arch, bool nofma, std::string* ptx) {
-  const char* opts[] = {arch, "--fmad=false"};
+static bool compile_one(const char* text, const char* arch, bool nofma, std::string* ptx, bool fastmath = false) {
+  const char* opts[3];
+  int nopts = 0;
+  opts[nopts++] = arch;
+  if (fastmath) opts[nopts++] = "--use_fast_math";
+  else if (nofma) opts[nopts++] = "--fmad=false";
   nvrtcProgram prog;
   if (nvrtcCreateProgram(&prog, text, "xmk_kernels.cu", 0, nullptr, nullptr) != NVRTC_SUCCESS) { ERR = "nvrtcCreateProgram failed"; return false; }
-  if (nvrtcCompileProgram(prog, nofma ? 2 : 1, opts) != NVRTC_SUCCESS) {
+  if (nvrtcCompileProgram(prog, nopts, opts) != NVRTC_SUCCESS) {
     size_t ls = 0; nvrtcGetProgramLogSize(prog, &ls); std::string lg(ls, 0); nvrtcGetProgramLog(prog, &lg[0]);
     ERR = "NVRTC compile failed: " + lg; return false;
   }
@@ -221,7 +485,9 @@ static bool compile_ptx(int major, int minor) {
   snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", major, minor);
   const char* fm = getenv("XMK_FMAD");
   const bool nofma = !(fm != nullptr && fm[0] == '1');
-  if (!compile_one(KSRC, arch, false, &PTX) || !compile_one(KSRC_STEP, arch, nofma, &PTX_STEP)) { PTX.clear(); return false; }
+  const char* fmath = getenv("XMK_FASTMATH");
+  const bool fastmath = (fmath != nullptr && fmath[0] == '1');
+  if (!compile_one(KSRC, arch, false, &PTX, fastmath) || !compile_one(KSRC_STEP, arch, nofma, &PTX_STEP, fastmath)) { PTX.clear(); return false; }
   return true;
 }
 
@@ -237,7 +503,9 @@ static const Mod* get_mod() {
       cuDeviceGetAttribute(&ma, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
       cuDeviceGetAttribute(&mi, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
     }
-    if (!compile_ptx(ma, mi)) return nullptr;
+    if (!compile_ptx(ma, mi)) {
+      if (ma < 10 || !compile_ptx(9, 0)) return nullptr;  // Blackwell forward-compat with CUDA 12.x NVRTC
+    }
   }
   CUmodule m, ms; Mod md;
   if (cuModuleLoadData(&ms, PTX_STEP.c_str()) != CUDA_SUCCESS) { ERR = "xmk: cuModuleLoadData failed (step kernels)"; return nullptr; }
@@ -250,8 +518,18 @@ static const Mod* get_mod() {
   if (cuModuleGetFunction(&md.rfwd, m, "xm_rms_silu_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.rbwd, m, "xm_rms_silu_bwd") != CUDA_SUCCESS) {
     ERR = "xmk: cuModuleGetFunction failed (rms kernels)"; return nullptr;
   }
-  if (cuModuleGetFunction(&md.rbwdg, m, "xm_rms_silu_bwdg") != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed (rms bwdg)"; return nullptr; }
-  if (cuModuleGetFunction(&md.sfwd, ms, "xm_step_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.sbwd, ms, "xm_step_bwd") != CUDA_SUCCESS) {
+  if (cuModuleGetFunction(&md.rbwdg, m, "xm_rms_silu_bwdg") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rfwd1, m, "xm_rms_silu_fwd_w1") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rbwd1, m, "xm_rms_silu_bwd_w1") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rbwdg1, m, "xm_rms_silu_bwdg_w1") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rfwd384, m, "xm_rms_silu_fwd_w1_384") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rbwd384, m, "xm_rms_silu_bwd_w1_384") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rbwdg384, m, "xm_rms_silu_bwdg_w1_384") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rfwdv8, m, "xm_rms_silu_fwd_v8") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rbwdv8, m, "xm_rms_silu_bwd_v8") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.rbwdgv8, m, "xm_rms_silu_bwdg_v8") != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed (rms bwdg/w1/v8)"; return nullptr; }
+  if (cuModuleGetFunction(&md.sfwd, ms, "xm_step_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.sbwd, ms, "xm_step_bwd") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.swmfwd, ms, "xm_step_wm_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.swmbwd, ms, "xm_step_wm_bwd") != CUDA_SUCCESS) {
     ERR = "xmk: cuModuleGetFunction failed (step kernels)"; return nullptr;
   }
   return &(MODS[ctx] = md);
@@ -378,19 +656,83 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepBwd, StepBwdImpl,
                                   .Arg<ffi::AnyBuffer>()
                                   .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
 
+static ffi::Error StepWmFwdImpl(CUstream stream, ffi::AnyBuffer X, ffi::AnyBuffer Y, ffi::AnyBuffer C,
+                                ffi::Result<ffi::AnyBuffer> X1, ffi::Result<ffi::AnyBuffer> FT) {
+  auto dx = X.dimensions();
+  if (dx.size() != 2 || dx[1] != SW_X) return ffi::Error::InvalidArgument("xm_step_wm_fwd: X must be (B,76)");
+  int B = (int)dx[0];
+  if (!rows_of(Y, B, SW_Y) || !rows_of(C, 1, SW_C) || !rows_of(*X1, B, SW_X) || !rows_of(*FT, B, SW_F))
+    return ffi::Error::InvalidArgument("xm_step_wm_fwd: operand shapes or types do not match");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  void *a0 = X.untyped_data(), *a1 = Y.untyped_data(), *a2 = C.untyped_data(), *o0 = X1->untyped_data(), *o1 = FT->untyped_data();
+  void* args[] = {&a0, &a1, &a2, &o0, &o1, &B};
+  if (cuLaunchKernel(m->swmfwd, KSTEP_WM_FWD_GRID(B), 1, KSTEP_WM_FWD_TB, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_step_wm_fwd: launch failed");
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepWmFwd, StepWmFwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+static ffi::Error StepWmBwdImpl(CUstream stream, ffi::AnyBuffer X, ffi::AnyBuffer Y, ffi::AnyBuffer C, ffi::AnyBuffer GX1, ffi::AnyBuffer GFT,
+                                ffi::Result<ffi::AnyBuffer> GX, ffi::Result<ffi::AnyBuffer> GY) {
+  auto dx = X.dimensions();
+  if (dx.size() != 2 || dx[1] != SW_X) return ffi::Error::InvalidArgument("xm_step_wm_bwd: X must be (B,76)");
+  int B = (int)dx[0];
+  if (!rows_of(Y, B, SW_Y) || !rows_of(C, 1, SW_C) || !rows_of(GX1, B, SW_X) || !rows_of(GFT, B, SW_F) ||
+      !rows_of(*GX, B, SW_X) || !rows_of(*GY, B, SW_Y))
+    return ffi::Error::InvalidArgument("xm_step_wm_bwd: operand shapes or types do not match");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  void *a0 = X.untyped_data(), *a1 = Y.untyped_data(), *a2 = C.untyped_data(), *a3 = GX1.untyped_data(), *a4 = GFT.untyped_data(),
+       *o0 = GX->untyped_data(), *o1 = GY->untyped_data();
+  void* args[] = {&a0, &a1, &a2, &a3, &a4, &o0, &o1, &B};
+  if (cuLaunchKernel(m->swmbwd, KSTEP_WM_BWD_GRID(B), 1, KSTEP_WM_BWD_TB, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_step_wm_bwd: launch failed");
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepWmBwd, StepWmBwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
 // xm_rms_silu_fwd: u (B,N) bf16, bias (N), gain (N) fp32 -> a (B,N) bf16, rs (B) fp32.  xm_rms_silu_bwd: da (B,N) bf16, u, bias, gain,
 // rs -> dh (B,N) bf16. N is a multiple of 256 (8 columns per thread, whole warps), at most 8192. da == nullptr: the forward kernel.
 static ffi::Error RmsSilu(CUstream stream, ffi::AnyBuffer* da, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, void* rs, size_t rs_count,
                           ffi::Result<ffi::AnyBuffer> out) {
   auto d = u.dimensions();
-  if (d.size() != 2 || d[0] < 1 || d[1] % 256 || d[1] > 8192 || u.element_type() != ffi::DataType::BF16 || !rows_of(bd, 1, (int)d[1]) ||
+  if (d.size() != 2 || d[0] < 1 || (d[1] != 384 && d[1] % 256) || d[1] > 8192 || u.element_type() != ffi::DataType::BF16 || !rows_of(bd, 1, (int)d[1]) ||
       !rows_of(g, 1, (int)d[1]) || rs_count != (size_t)d[0] || out->element_count() != u.element_count() || out->element_type() != ffi::DataType::BF16 ||
       (da != nullptr && (da->element_count() != u.element_count() || da->element_type() != ffi::DataType::BF16)))
-    return ffi::Error::InvalidArgument("xm_rms_silu: da, u and the output (B,N) bf16 with N a multiple of 256, bias and gain (N) fp32, rs (B) fp32");
+    return ffi::Error::InvalidArgument("xm_rms_silu: da, u and the output (B,N) bf16 with N=384 or multiple of 256, bias and gain (N) fp32, rs (B) fp32");
   const Mod* m = get_mod();
   if (m == nullptr) return ffi::Error::Internal(ERR);
   int B = (int)d[0], N = (int)d[1];
   void *p_da = da != nullptr ? da->untyped_data() : nullptr, *p_u = u.untyped_data(), *p_bd = bd.untyped_data(), *p_g = g.untyped_data(), *p_o = out->untyped_data();
+  static const bool use_w1 = [] { const char* e = getenv("XMK_W1"); return e != nullptr && e[0] == '1'; }();
+  static const int use_v8 = [] { const char* e = getenv("XMK_VEC8"); return e != nullptr ? atoi(e) : 0; }();
+  if (N == 384 || (use_w1 && N == 512)) {
+    void* af1[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B};
+    void* ab1[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B};
+    CUfunction fn = (N == 384) ? (da != nullptr ? m->rbwd384 : m->rfwd384) : (da != nullptr ? m->rbwd1 : m->rfwd1);
+    if (cuLaunchKernel(fn, B, 1, 1, 32, 1, 1, 0, stream, da != nullptr ? ab1 : af1, nullptr) != CUDA_SUCCESS)
+      return ffi::Error::Internal("xm_rms_silu_w1: launch failed");
+    return ffi::Error::Success();
+  }
+  if (use_v8 > 0) {
+    int rb = (use_v8 >= 2) ? 1 : 2;
+    void* afv[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B, &N, &rb};
+    void* abv[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B, &N, &rb};
+    if (cuLaunchKernel(da != nullptr ? m->rbwdv8 : m->rfwdv8, (B + rb - 1) / rb, 1, 1, N / 8, 1, 1, 0, stream, da != nullptr ? abv : afv, nullptr) != CUDA_SUCCESS)
+      return ffi::Error::Internal("xm_rms_silu_v8: launch failed");
+    return ffi::Error::Success();
+  }
   void* af[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B, &N};
   void* ab[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B, &N};
   if (cuLaunchKernel(da != nullptr ? m->rbwd : m->rfwd, (B + 1) / 2, 1, 1, N / 8, 1, 1, 0, stream, da != nullptr ? ab : af, nullptr) != CUDA_SUCCESS)
@@ -422,15 +764,26 @@ static ffi::Error RmsSiluBwdGImpl(CUstream stream, ffi::AnyBuffer da, ffi::AnyBu
   auto du = u.dimensions();
   if (du.size() != 2 || u.element_type() != ffi::DataType::BF16) return ffi::Error::InvalidArgument("xm_rms_silu_bwdg: u must be (B,N) bf16");
   int B = (int)du[0], N = (int)du[1], nblk = (B + 1) / 2;
-  if (B < 1 || N % 256 || N > 8192 || da.element_count() != (size_t)B * N || da.element_type() != ffi::DataType::BF16 || dh->element_count() != (size_t)B * N ||
+  if (B < 1 || (N != 384 && N % 256) || N > 8192 || da.element_count() != (size_t)B * N || da.element_type() != ffi::DataType::BF16 || dh->element_count() != (size_t)B * N ||
       !rows_of(bd, 1, N) || !rows_of(g, 1, N) || !rows_of(r, B, 1) || !rows_of(*dg, 1, N) || !rows_of(*scratch, nblk, N))
-    return ffi::Error::InvalidArgument("xm_rms_silu_bwdg: da, u, dh (B,N) bf16 with N a multiple of 256, bias, gain, dg (N) fp32, rs (B) fp32, scratch ((B + 1) / 2, N) fp32");
+    return ffi::Error::InvalidArgument("xm_rms_silu_bwdg: da, u, dh (B,N) bf16 with N=384 or multiple of 256, bias, gain, dg (N) fp32, rs (B) fp32, scratch ((B + 1) / 2, N) fp32");
   const Mod* m = get_mod();
   if (m == nullptr) return ffi::Error::Internal(ERR);
   void *p_da = da.untyped_data(), *p_u = u.untyped_data(), *p_bd = bd.untyped_data(), *p_g = g.untyped_data(), *p_r = r.untyped_data();
   void *p_dh = dh->untyped_data(), *p_dg = dg->untyped_data(), *p_scr = scratch->untyped_data();
-  void* a1[] = {&p_da, &p_u, &p_bd, &p_g, &p_r, &p_dh, &p_scr, &B, &N};
-  if (cuLaunchKernel(m->rbwdg, nblk, 1, 1, N / 8, 1, 1, 0, stream, a1, nullptr) != CUDA_SUCCESS) return ffi::Error::Internal("xm_rms_silu_bwdg: launch failed");
+  static const bool use_w1 = [] { const char* e = getenv("XMK_W1"); return e != nullptr && e[0] == '1'; }();
+  static const int use_v8 = [] { const char* e = getenv("XMK_VEC8"); return e != nullptr ? atoi(e) : 0; }();
+  if (N == 384 || (use_w1 && N == 512)) {
+    void* a1w[] = {&p_da, &p_u, &p_bd, &p_g, &p_r, &p_dh, &p_scr, &B};
+    CUfunction fn = (N == 384) ? m->rbwdg384 : m->rbwdg1;
+    if (cuLaunchKernel(fn, nblk, 1, 1, 32, 1, 1, 0, stream, a1w, nullptr) != CUDA_SUCCESS) return ffi::Error::Internal("xm_rms_silu_bwdg_w1: launch failed");
+  } else if (use_v8 > 0) {
+    void* a1v[] = {&p_da, &p_u, &p_bd, &p_g, &p_r, &p_dh, &p_scr, &B, &N};
+    if (cuLaunchKernel(m->rbwdgv8, nblk, 1, 1, N / 8, 1, 1, 0, stream, a1v, nullptr) != CUDA_SUCCESS) return ffi::Error::Internal("xm_rms_silu_bwdg_v8: launch failed");
+  } else {
+    void* a1[] = {&p_da, &p_u, &p_bd, &p_g, &p_r, &p_dh, &p_scr, &B, &N};
+    if (cuLaunchKernel(m->rbwdg, nblk, 1, 1, N / 8, 1, 1, 0, stream, a1, nullptr) != CUDA_SUCCESS) return ffi::Error::Internal("xm_rms_silu_bwdg: launch failed");
+  }
   void* a2[] = {&p_scr, &p_dg, &nblk, &N};
   if (cuLaunchKernel(m->red, (N + 31) / 32, 1, 1, 512, 1, 1, 0, stream, a2, nullptr) != CUDA_SUCCESS) return ffi::Error::Internal("xm_col_reduce: launch failed");
   return ffi::Error::Success();

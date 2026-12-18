@@ -57,10 +57,11 @@ class MDP:
     """Observation, reward (BeyondMimic's tracking terms plus InstantTrack's contact term), hard and soft termination, and
     the critic's privileged features."""
 
-    def __init__(self, kin, default_q, feet: list[int], xi_dim: int):
+    def __init__(self, kin, default_q, feet: list[int], xi_dim: int, obs_mode: str = "default"):
         self.kin = kin
         J = len(default_q)
         self.J, self.xi_dim = J, xi_dim
+        self.obs_mode = obs_mode
         self.default_q = np.asarray(default_q, np.float32)
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * SOFT_LIMIT_FACTOR, mid + half * SOFT_LIMIT_FACTOR
@@ -71,12 +72,20 @@ class MDP:
         self.obs_noise = np.asarray(np.concatenate((np.full(J, n[0]), np.full(J, n[1]), np.full(3, n[2]), np.full(3, n[3]),
                                                      np.full(J, n[4]), np.full(6, n[5]))), np.float32)  # fmt: skip
 
+    def rel_ori(self, R, rR):
+        """Reference root orientation in the robot's frame (6D): global-yaw in default mode, yaw-cancelled IMU-only in tilt mode."""
+        if self.obs_mode == "tilt":
+            R_t = mm3(tr3(yaw_mat(R)), R)
+            rR_t = mm3(tr3(yaw_mat(rR)), rR)
+            return mat_to_6d(mm3(tr3(R_t), rR_t))
+        return mat_to_6d(mm3(tr3(R), rR))
+
     def obs(self, motion, S, a_prev, xi, f):
         """Noise-free observation: q - q0 - offset, qd, body angular velocity, projected gravity, a_prev, ref orientation (6D)."""
         p, R, v, w, q, qd = S
         Rt = tr3(R)
         dq0 = xi[..., 1 : 1 + self.J]
-        rel = mat_to_6d(mm3(Rt, motion.root_R[f]))
+        rel = self.rel_ori(R, motion.root_R[f])
         return jnp.concatenate((q - self.default_q - dq0, qd, mv3(Rt, w), -R[..., 2, :], a_prev, rel), -1)
 
     def add_noise(self, key, o):
@@ -97,10 +106,18 @@ class MDP:
         ref_bR = mm3(dR[..., None, :, :], motion.body_R[f])
         e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
-        e_lv = ((motion.body_v[f] - bv) ** 2).sum(-1).mean(-1)
-        e_av = ((motion.body_w[f] - bw) ** 2).sum(-1).mean(-1)
-        e_rp = ((rp - p) ** 2).sum(-1)
-        e_ro = rot_angle_sq(rR, R)
+        if self.obs_mode == "tilt":
+            ref_bv = mv3(dR[..., None, :, :], motion.body_v[f])
+            ref_bw = mv3(dR[..., None, :, :], motion.body_w[f])
+            e_lv = ((ref_bv - bv) ** 2).sum(-1).mean(-1)
+            e_av = ((ref_bw - bw) ** 2).sum(-1).mean(-1)
+            e_rp = (rp[..., 2] - p[..., 2]) ** 2
+            e_ro = rot_angle_sq(mm3(dR, rR), R)
+        else:
+            e_lv = ((motion.body_v[f] - bv) ** 2).sum(-1).mean(-1)
+            e_av = ((motion.body_w[f] - bw) ** 2).sum(-1).mean(-1)
+            e_rp = ((rp - p) ** 2).sum(-1)
+            e_ro = rot_angle_sq(rR, R)
         r_track = (jnp.exp(-e_pos / BODY_POS_STD**2) + jnp.exp(-e_ori / BODY_ORI_STD**2) + jnp.exp(-e_lv / BODY_LINVEL_STD**2)
                    + jnp.exp(-e_av / BODY_ANGVEL_STD**2) + 0.5 * jnp.exp(-e_rp / ROOT_POS_STD**2) + 0.5 * jnp.exp(-e_ro / ROOT_ORI_STD**2))  # fmt: skip
         r_rate = ((a - a_prev) ** 2).sum(-1)
@@ -200,5 +217,7 @@ class MDP:
         rp, rR, _, ref_bp = self._anchored_ref(motion, p, R, f)
         e_body = mv3(Ht[..., None, :, :], ref_bp - bp).reshape(bp.shape[:-2] + (-1,))
         e_root = mv3(Ht, rp - p)
-        rel = mat_to_6d(mm3(tr3(R), rR))
+        if self.obs_mode == "tilt":
+            e_root = e_root.at[..., :2].set(0.0)
+        rel = self.rel_ori(R, rR)
         return jnp.concatenate((invariant_features(S), motion.q[f] - q, e_body, e_root, rel, xi_n), -1)

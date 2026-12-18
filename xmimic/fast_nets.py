@@ -240,6 +240,25 @@ def _rsf_bwd(res, da):
 rms_silu_fit.defvjp(_rsb_fwd, _rsf_bwd)
 
 
+@jax.custom_vjp
+def elu_bf16(h):
+    """bf16(elu(h)) whose VJP computes elu'(h) = 1 + min(a, 0) from its bf16 output a (zero extra storage, zero exp in bwd)."""
+    return jax.nn.elu(h).astype(BF16)
+
+
+def _elu_bf16_fwd(h):
+    a = jax.nn.elu(h).astype(BF16)
+    return a, a
+
+
+def _elu_bf16_bwd(a, da):
+    af = a.astype(F32)
+    return ((da.astype(F32) * (jnp.minimum(af, 0.0) + 1.0)).astype(BF16).astype(F32),)
+
+
+elu_bf16.defvjp(_elu_bf16_fwd, _elu_bf16_bwd)
+
+
 def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=False):
     """nets.mlp_apply with bf16 GEMM outputs and the LayerNorm above. Returns (output, [bf16 input of every layer]) for
     deferred weight gradients."""
@@ -276,6 +295,9 @@ def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=F
             h = nets.rms_norm(h, layer["rms_g"])
         elif "dyt_a" in layer:
             h = nets.dyt(h, layer["dyt_a"], layer["dyt_g"], layer["dyt_b"])
+        elif act is jax.nn.elu and (os.environ.get("XMIMIC_ELU_BF16", "0") == "1" or "elubf16" in OPTS):
+            h = elu_bf16(h)
+            continue
         h = act(h)
 
 
@@ -311,7 +333,9 @@ def quat_to_rotvec(q):
     """rot.quat_to_rotvec (exact)."""
     q = q * jnp.where(q[..., :1] < 0, -1.0, 1.0)
     v = q[..., 1:]
-    sin_half = jnp.linalg.norm(v, axis=-1, keepdims=True)
+    # Keep sqrt's VJP finite at the identity, even in the inactive branch.
+    # This floor is below the existing small-angle threshold of 1e-6.
+    sin_half = jnp.sqrt(jnp.maximum(jnp.sum(v * v, axis=-1, keepdims=True), 1e-14))
     half = jnp.arctan2(sin_half, q[..., :1])
     scale = jnp.where(sin_half < 1e-6, 2.0 / jnp.maximum(q[..., :1], 1e-6), 2 * half / (sin_half + 1e-12))
     return v * scale
@@ -381,29 +405,96 @@ def step_glue(X, y, a, rr, nz, dq0, C):
     return step_glue_jax(X, y, a, rr, nz, dq0, C)
 
 
+@jax.custom_vjp
+def _step_glue_wm_ffi(X, y, C):
+    return ffk.step_wm_fwd(X, y, C)
+
+
+def _sgwm_fwd(X, y, C):
+    return ffk.step_wm_fwd(X, y, C), (X, y, C)
+
+
+def _sgwm_bwd(res, g):
+    X, y, C = res
+    dX, dy = ffk.step_wm_bwd(X, y, C, g[0], g[1])
+    return dX, dy, jnp.zeros_like(C)
+
+
+_step_glue_wm_ffi.defvjp(_sgwm_fwd, _sgwm_bwd)
+
+
+def step_glue_wm(X, y, C):
+    """Lightweight world-model step glue (X1, FT only; zero O/RR/NZ/DQ0/A)."""
+    if ffk.available() and X.ndim == 2 and X.shape[-1] == ffk.STEP_X and X.dtype == jnp.float32 and not opt("stepjax") and os.environ.get("XMIMIC_STEP_WM", "1") != "0":
+        return _step_glue_wm_ffi(X, y, sg(C))
+    B = X.shape[0]
+    rr = jnp.broadcast_to(jnp.eye(3, dtype=F32).reshape(9), (B, 9))
+    nz = jnp.zeros((B, ffk.STEP_O), F32)
+    dq0 = jnp.zeros((B, ffk.STEP_J), F32)
+    X1, _, ft = step_glue(X, y, dq0, rr, nz, dq0, C)
+    return X1, ft
+
+
 # ---------------------------------------------------------------- Muon with same-shape matrices stacked
-NS_COEFFS = (3.4445, -4.775, 2.0315)
+from .optim import NS_COEFFS, POLAR_COEFFS, _ns_coeffs
 
 
-def newton_schulz_batched(G, steps: int = 5, eps: float = 1e-7):
+def newton_schulz_batched(G, steps: int = 5, eps: float = 1e-7, polar: int = 0):
     """optim.newton_schulz on a stack (n, rows, cols) of same-shape matrices: one batched GEMM per product instead of n.
     Every matrix sees the reference arithmetic (bf16 operands, fp32 accumulation, bf16 rounding)."""
-    a, b, c = NS_COEFFS
     X = G.astype(BF16)
     tall = X.shape[-2] > X.shape[-1]
     if tall:
         X = jnp.swapaxes(X, -1, -2)
     nrm = jnp.sqrt(jnp.sum(jnp.square(X.astype(F32)), axis=(-2, -1), keepdims=True))
-    X = X / jnp.maximum(nrm, eps).astype(BF16)
+    denom = jnp.maximum(nrm, eps)
+    if polar:
+        denom = denom * 1.02
+    X = X / denom.astype(BF16)
     bmm = partial(jnp.einsum, preferred_element_type=F32)
-    for _ in range(steps):
+    coeffs = _ns_coeffs(steps, polar)
+    for idx_s, (a, b, c) in enumerate(coeffs):
+        if polar and idx_s < len(coeffs) - 1:
+            a, b, c = a / 1.01, b / (1.01**3), c / (1.01**5)
         A = bmm("nij,nkj->nik", X, X).astype(BF16)
         B = (b * A.astype(F32) + c * bmm("nij,njk->nik", A, A)).astype(BF16)
         X = (a * X.astype(F32) + bmm("nij,njk->nik", B, X)).astype(BF16)
     return jnp.swapaxes(X, -1, -2) if tall else X
 
 
-def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0):
+def _normuon(upd):
+    """NorMuon: equalize per-output-neuron RMS while preserving matrix Frobenius norm."""
+    rms_col = jnp.sqrt(jnp.mean(upd * upd, axis=0, keepdims=True) + 1e-12)
+    rms_all = jnp.sqrt(jnp.mean(upd * upd) + 1e-12)
+    return upd * (rms_all / rms_col)
+
+
+def newton_schulz_sym(G, steps: int = 5, eps: float = 1e-7, polar: int = 0):
+    """Exact block-diagonal Newton-Schulz for half-swap mirror-tied matrices [[A, B], [B, A]] (75% fewer FLOPs)."""
+    n, M, N = G.shape
+    a, b = jnp.split(G[:, : M // 2].astype(F32), 2, axis=-1)
+    uv = jnp.stack((a + b, a - b), axis=1).astype(BF16)  # (n, 2, M/2, N/2)
+    tall = uv.shape[-2] > uv.shape[-1]
+    if tall:
+        uv = jnp.swapaxes(uv, -1, -2)
+    nrm = jnp.sqrt(jnp.sum(jnp.square(uv.astype(F32)), axis=(-3, -2, -1), keepdims=True))
+    denom = jnp.maximum(nrm, eps) * (1.02 if polar else 1.0)
+    X = (uv / denom.astype(BF16)).reshape(n * 2, uv.shape[-2], uv.shape[-1])
+    bmm = partial(jnp.einsum, preferred_element_type=F32)
+    coeffs = _ns_coeffs(steps, polar)
+    for idx_s, (ca, cb, cc) in enumerate(coeffs):
+        if polar and idx_s < len(coeffs) - 1:
+            ca, cb, cc = ca / 1.01, cb / (1.01**3), cc / (1.01**5)
+        A = bmm("nij,nkj->nik", X, X).astype(BF16)
+        B = (cb * A.astype(F32) + cc * bmm("nij,njk->nik", A, A)).astype(BF16)
+        X = (ca * X.astype(F32) + bmm("nij,njk->nik", B, X)).astype(BF16)
+    X = (jnp.swapaxes(X, -1, -2) if tall else X).reshape(n, 2, M // 2, N // 2).astype(F32)
+    u, v = X[:, 0], X[:, 1]
+    oa, ob = 0.5 * (u + v), 0.5 * (u - v)
+    return jnp.concatenate((jnp.concatenate((oa, ob), -1), jnp.concatenate((ob, oa), -1)), -2)
+
+
+def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False, sym_block: bool = False):
     """optim.step with the Muon matrices of equal shape orthogonalized together (bf16: a batched GEMM may accumulate in
     another order, and the bf16 Newton-Schulz iteration turns that into 1-ulp bf16 differences of the update)."""
     b1, b2 = betas
@@ -426,10 +517,12 @@ def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 
     for shape, idx in groups.items():
         bufs = [momentum * flat_s[i]["buf"] + (1 - momentum) * flat_g[i] for i in idx]
         nest = jnp.stack([flat_g[i] + momentum * (bf - flat_g[i]) for i, bf in zip(idx, bufs)])
-        upd = newton_schulz_batched(nest).astype(F32)
+        ns_fn = newton_schulz_sym if (sym_block and shape[0] % 2 == 0 and shape[1] % 2 == 0 and max(shape) >= 512) else newton_schulz_batched
+        upd = ns_fn(nest, steps=ns_steps, polar=ns_polar).astype(F32)
         ratio = 0.2 * max(shape[0], shape[1]) ** 0.5
         for k, i in enumerate(idx):
-            new_p[i] = flat_p[i] - lr * ratio * upd[k]
+            uk = _normuon(upd[k]) if normuon else upd[k]
+            new_p[i] = flat_p[i] - lr * ratio * uk
             if unit:  # TRACK NN: back to the start norm of torch's default init, sqrt(out / 3)
                 new_p[i] = new_p[i] * ((shape[1] / 3.0) ** 0.5 / jnp.linalg.norm(new_p[i]))
             new_s[i] = {"buf": bufs[k]}

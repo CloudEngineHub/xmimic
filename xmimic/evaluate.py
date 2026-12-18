@@ -72,14 +72,15 @@ def main(argv=None):
         N = M * R * C  # world n: checkpoint n // (R*C), replica (n // C) % R, clip n % C
         params = jax.tree.map(lambda *x: jnp.stack(x), *[c[0] for c in cks])
         bufs = jax.tree.map(lambda *x: jnp.stack(x), *[c[1] for c in cks])
-        sim = Sim(mj, meta, N, None, eval_mode=True)
-        mdp = MDP(kin, meta["default_joint_pos"], feet, sim.layout.dim)
-        sim.mdp = mdp
+        sim = Sim(mj, meta, N, None, eval_mode=True, settled_starts=cfg.get("settled_starts", 0))
+        sim.mdp = MDP(kin, meta["default_joint_pos"], feet, sim.layout.dim, obs_mode="default")
+        obs_mode = cfg.get("obs_mode", "default")
+        obs_mdp = sim.mdp if obs_mode == "default" else MDP(kin, meta["default_joint_pos"], feet, sim.layout.dim, obs_mode=obs_mode)
         clip_of = jnp.arange(N) % C
         model_b, st = sim.init(jax.random.PRNGKey(0), motion)
         st = sim.reset_masked(motion, st, jnp.ones(N, bool), jax.random.PRNGKey(1), frames=motion.clip_start[clip_of])
         clip_end = motion.clip_end[clip_of]
-        o = sim.observe(motion, st)
+        o = obs_mdp.obs(motion, sim.state(st["data"]), st["a_prev"], st["xi"], st["f"])
         carry = {"st": st, "hist": jnp.broadcast_to(o[:, None], (N, Hh, o.shape[-1])), "ret": jnp.zeros(N), "first": jnp.ones((), bool)}
 
         def act(p, b, h, g):
@@ -89,7 +90,7 @@ def main(argv=None):
         def run(carry, model_b, motion):
             def step(cr, _):
                 st = cr["st"]
-                o = sim.observe(motion, st)
+                o = obs_mdp.obs(motion, sim.state(st["data"]), st["a_prev"], st["xi"], st["f"])
                 h = jnp.where(cr["first"], cr["hist"], jnp.concatenate((cr["hist"][:, 1:], o[:, None]), 1))
                 g = motion.goal(st["f"], K)
                 a = jax.vmap(act)(params, bufs, h.reshape(M, R * C, *h.shape[1:]), g.reshape(M, R * C, -1)).reshape(N, -1)

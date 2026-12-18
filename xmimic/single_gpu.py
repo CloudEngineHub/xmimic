@@ -21,7 +21,8 @@ from .runtime import RunLog, compile_all, freeze_gc, run_pipelined, write_json
 
 def run(cfg: Config):
     os.makedirs(cfg.log_dir, exist_ok=True)
-    meta = {**dataclasses.asdict(cfg), "gpus": cfg.gpus}
+    env_rec = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("XM_", "XMIMIC_", "XMK_", "XLA_")) or k == "CUDA_VISIBLE_DEVICES"}
+    meta = {**dataclasses.asdict(cfg), "gpus": cfg.gpus, "_env": env_rec}
     write_json(os.path.join(cfg.log_dir, "args.json"), meta)
     t_proc = time.time()
     xm = trainer_class(cfg)(cfg)

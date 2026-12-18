@@ -117,36 +117,6 @@ CRITIC_KEYS = ("critic", "critic_b", "opt_v")
 FP_CHUNK = 25  # FP / FP1: iterations per trainer program (probe sweeps start at multiples of eprobe_every = 125)
 
 
-_PSTAGE = os.environ.get("XMIMIC_PSTAGE", "")  # letters: l m c P (learner 1: batch, world model, critic, policy), L M C Q (learner 2)
-_PSTAGE_N = int(os.environ.get("XMIMIC_PSTAGE_N", "1"))  # buffers per input kind, used in turn
-
-
-class _PStager:
-    """TRACK LAYOUT generation 13, XMIMIC_PSTAGE=<letters> (MACH: the same values): every input of a gradient-stage program of
-    the pair form is copied into a persistent device buffer by a tiny program with that buffer donated (class _Stager of TRACK
-    PROFILE, xm1/work/profile/addr). The gradient stage then reads its inputs at the same device addresses in every pass, so
-    XLA does not record the cuBLAS calls of its command buffer again (MEASURED by TRACK PROFILE: 15 us of host time per GEMM
-    with new addresses on the H200 host, and the gradient stage is not donated: all its inputs are new buffers in every pass)."""
-
-    def __init__(self):
-        self.buf, self.on, self.i = {}, {}, {}
-        self.fn = jax.jit(lambda buf, msg, on: jax.tree.map(lambda b, m: jax.lax.select(jnp.broadcast_to(on, b.shape), m, b), buf, msg),
-                          donate_argnums=(0,))
-
-    def __call__(self, name, msg, dev):
-        if name not in _PSTAGE:
-            return msg
-        if name not in self.buf:
-            self.buf[name] = [jax.tree.map(lambda m: jax.device_put(np.zeros(m.shape, m.dtype), dev), msg) for _ in range(_PSTAGE_N)]
-            self.on[name] = jax.device_put(np.ones((), bool), dev)
-            self.i[name] = 0
-            print(f"XMIMIC_PSTAGE {name}: {len(jax.tree.leaves(msg))} leaves, {sum(int(x.size) * x.dtype.itemsize for x in jax.tree.leaves(msg)) / 1e6:.1f} MB, "
-                  f"{_PSTAGE_N} buffers on {dev}", flush=True)
-        i = self.i[name] = (self.i[name] + 1) % _PSTAGE_N
-        self.buf[name][i] = self.fn(self.buf[name][i], msg, self.on[name])
-        return self.buf[name][i]
-
-
 class _Holders:
     """TRACK LEARNER, XMIMIC_PERSIST (MACH, the same values bit by bit): a message is copied into a holder on its card by a
     tiny program that donates the holder, so the reader finds it at the same device address in every pass."""
@@ -422,7 +392,7 @@ class Prober:
         with jax.default_device(dev):
             self.motion = jax.device_put(xm.motion, dev)
             self.penv = Sim(xm.mj_model, xm.meta, xm.P, xm.mdp, eval_mode=True, gamma=c.gamma, device=dev,
-                            physics=c.probe_physics, nabla_iters=c.nabla_iters)
+                            physics=c.probe_physics, nabla_iters=c.nabla_iters, settled_starts=c.settled_starts)
             self.penv.set_physics(c.phys_call, c.phys_graph, c.phys_fuse, c.phys_dense, device=dev, cull=c.phys_cull)
             self.model, pst = self.penv.init(key, self.motion)
         P, nb = xm.P, xm.motion.num_bins
@@ -672,7 +642,8 @@ def run(cfg: Config):
     n_need = max(dev_map) + 1 if dev_map else cfg.gpus
     assert len(devs) >= n_need, f"layout {layout} needs {n_need} GPUs, found {len(devs)}"
     os.makedirs(cfg.log_dir, exist_ok=True)
-    meta = {**dataclasses.asdict(cfg), "gpus": cfg.gpus}
+    env_rec = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("XM_", "XMIMIC_", "XMK_", "XLA_")) or k == "CUDA_VISIBLE_DEVICES"}
+    meta = {**dataclasses.asdict(cfg), "gpus": cfg.gpus, "_env": env_rec}
     write_json(os.path.join(cfg.log_dir, "args.json"), meta)
     t_proc = time.time()
     with jax.default_device(devs[0]):
@@ -807,7 +778,7 @@ def _run_al(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ext
         tmp = {**cA, "key": key, "step_acc": acc - n, "pi": unpack_pi(pi_pk)}
         tmp, cstats = xm.collect(consts, tmp, k_c, n)
         tmp = xm.decay_tick(tmp, it, cstats)  # the LR-decay trigger needs the collection stats: decided here, sent along
-        tmp, wstats = xm.wm_updates(tmp, k_w, xm.wm_lr(lr))
+        tmp, wstats = xm.wm_updates(tmp, k_w, xm.wm_lr(lr, it))
         msg = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b), "wm": tmp["wm"], "wm_b": tmp["wm_b"], "pi_b": tmp["pi_b"],
                "decay_at": tmp["decay_at"] + 0}  # fmt: skip
         out = {k: tmp[k] for k in cA}
@@ -980,7 +951,7 @@ def _run_al_split(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, met
 
     def collect(consts, cA, pi_pk, n):
         it = cA["it"]
-        lr = xm.wm_lr(xm.lr_at(it.astype(f32)))  # the world-model rate of the chain (head and tail), as _run_al's xm.wm_updates(.., xm.wm_lr(lr))
+        lr = xm.wm_lr(xm.lr_at(it.astype(f32)), it)  # the world-model rate of the chain (head and tail), as _run_al's xm.wm_updates(.., xm.wm_lr(lr, it))
         key, k_c, k_w, _, k_b = jax.random.split(cA["key"], 5)  # the keys of _run_al's actor
         acc = cA["step_acc"] + 1.0 / cfg.utd
         n_dev = jnp.floor(acc).astype(jnp.int32)
@@ -1284,9 +1255,9 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         key, k_w = jax.random.split(cW["key"])
         buf = cW["buf"]
         idx = (buf["ptr"] + jnp.arange(n_max)) % buf["s"].shape[0]
-        buf = {**{k: buf[k].at[idx].set(msg_w["rows"][k]) for k in rb.FIELDS}, "ptr": (buf["ptr"] + msg_w["n"]) % buf["s"].shape[0],
+        buf = {**buf, **{k: buf[k].at[idx].set(msg_w["rows"][k]) for k in rb.FIELDS}, "ptr": (buf["ptr"] + msg_w["n"]) % buf["s"].shape[0],
                "size": jnp.minimum(buf["size"] + msg_w["n"], buf["s"].shape[0])}  # fmt: skip
-        tmp, wstats = xm.wm_updates({"buf": buf, "wm": cW["wm"], "wm_b": msg_w["wm_b"], "opt_wm": cW["opt_wm"]}, k_w, xm.wm_lr(lr))
+        tmp, wstats = xm.wm_updates({"buf": buf, "wm": cW["wm"], "wm_b": msg_w["wm_b"], "opt_wm": cW["opt_wm"]}, k_w, xm.wm_lr(lr, it))
         out = {"buf": tmp["buf"], "wm": tmp["wm"], "opt_wm": tmp["opt_wm"], "key": key, "it": it + 1}
         return out, {"wm": pack(tmp["wm"]), "wm_b": jax.tree.map(lambda x: x + 0, msg_w["wm_b"])}, {"wm": wstats["wm"][-1], "wm8": wstats["wm8"][-1]}
 
@@ -1331,21 +1302,23 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     Bh = cfg.pi_batch // 2
     to32 = lambda t: jax.tree.map(lambda x: x.astype(f32), t)  # noqa: E731
 
-    def _part_in(pi, msg_l, msg_wm, msg_c):
-        return {"pi": pi, "pi_b": msg_l["pi_b"], "wm": unpack_wm(msg_wm["wm"]), "wm_b": msg_wm["wm_b"], **msg_c}
+    def _part_in(pi, msg_l, msg_wm, msg_c, update_index):
+        # AWLL applies one policy update per iteration. Its avg_n and it advance together,
+        # including skipped non-finite updates. The second gradient of a pair is for it + 1.
+        return {"avg_n": update_index, "pi": pi, "pi_b": msg_l["pi_b"], "wm": unpack_wm(msg_wm["wm"]), "wm_b": msg_wm["wm_b"], **msg_c}
 
     def lead_grads(consts, cL, msg_l, msg_wm, msg_c):
         """Learner 1, gradient stage: rows 0:B/2 (also the critic phase's key and learning rate)."""
         _, k_p = jax.random.split(cL["key"])
-        g, st, crit, k_c = xm.policy_part(consts, _part_in(cL["pi"], msg_l, msg_wm, msg_c), k_p, msg_l["batch"], 0, Bh)
+        g, st, crit, k_c = xm.policy_part(consts, _part_in(cL["pi"], msg_l, msg_wm, msg_c, cL["it"]), k_p, msg_l["batch"], 0, Bh)
         return g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at(cL["it"].astype(f32)))}
 
     def follow_grads(consts, c2, pi_pk, msg_l, msg_wm, msg_c):
         """Learner 2, gradient stage: rows B/2:B with learner 1's policy (packed bf16 weights, upcast: every matmul rounds
         the weights to bf16 anyway, and the gradient leaves stay fp32). Its key chain is learner 1's."""
         key, k_p = jax.random.split(c2["key"])
-        g, st, crit, _ = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c), k_p, msg_l["batch"], Bh, 2 * Bh)
-        return {"key": key}, g, st, crit
+        g, st, crit, _ = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c2["it"]), k_p, msg_l["batch"], Bh, 2 * Bh)
+        return {"key": key, "it": c2["it"] + 1}, g, st, crit
 
     def lead_apply(cL, g1, g2, st1, st2, msg_l):
         """Learner 1, update stage on the mean of the two gradients (no donation: lead_grads still reads cL)."""
@@ -1376,7 +1349,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     def lead_grads_pair(consts, cL, msg_l, msg_wm, msg_c):
         """Learner 1, gradient stage of the pair's first update: the whole batch at the newest policy."""
         _, k_p = jax.random.split(cL["key"])
-        g, st, crit, k_c = xm.policy_part(consts, _part_in(cL["pi"], msg_l, msg_wm, msg_c), k_p, msg_l["batch"], 0, cfg.pi_batch)
+        g, st, crit, k_c = xm.policy_part(consts, _part_in(cL["pi"], msg_l, msg_wm, msg_c, cL["it"]), k_p, msg_l["batch"], 0, cfg.pi_batch)
         return g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at(cL["it"].astype(f32)))}
 
     def follow_grads_pair(consts, c2, pi_pk, msg_l, msg_wm, msg_c):
@@ -1385,7 +1358,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         split further, its iteration count + 1."""
         key1, _ = jax.random.split(c2["key"])
         key2, k_p = jax.random.split(key1)
-        g, st, crit, k_c = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c), k_p, msg_l["batch"], 0, cfg.pi_batch)
+        g, st, crit, k_c = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c2["it"] + 1), k_p, msg_l["batch"], 0, cfg.pi_batch)
         return {"key": key2, "it": c2["it"] + 2}, g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at((c2["it"] + 1).astype(f32)))}
 
     def pair_apply(cL, g, st, msg_l):
@@ -1410,7 +1383,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         """XMIMIC_SPLIT_CHECK=1: the mean of the two half-batch gradients against the gradient of the unsplit update on
         the same inputs -> (relative L2 error, largest absolute error, largest absolute entry, losses)."""
         _, k_p = jax.random.split(cL["key"])
-        tmp = _part_in(cL["pi"], msg_l, msg_wm, msg_c)
+        tmp = _part_in(cL["pi"], msg_l, msg_wm, msg_c, cL["it"])
         gA, sA_, _, _ = xm.policy_part(consts, tmp, k_p, msg_l["batch"], 0, Bh)
         gB, sB_, _, _ = xm.policy_part(consts, tmp, k_p, msg_l["batch"], Bh, 2 * Bh)
         k_i = jax.random.split(k_p, 4)[2]
@@ -1443,7 +1416,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     if split:
         assert co and cfg.pi_batch % 2 == 0, "AWLL needs --critic_offload 1 and an even --pi_batch"
         consts_L2 = put({"motion": consts["motion"]}, devL2)
-        c2 = put({"key": jax.random.fold_in(carry["key"], 7), **({"it": carry["it"]} if pair else {})}, devL2)  # learner 1's key chain
+        c2 = put({"key": jax.random.fold_in(carry["key"], 7), "it": carry["it"]}, devL2)  # learner 1's key chain
         pi2 = put(pi_pk0, devL2)
         msg_c2 = put({"critic": carry["critic"], "critic_b": carry["critic_b"]}, devL2)
     warm_in = {**cA, "pi": unpack_pi(pi_w)}
@@ -1571,8 +1544,8 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 return _f(consts, un_cL(cLp), ml, mwm, mc)
 
             def pair_apply(cLp, gp, ml, _f=pair_apply):
-                out, pi_pk, avg_pk, st = _f(un_cL(cLp), gp, ml)
-                return pack_cL(out), pi_pk, avg_pk, st
+                res = _f(un_cL(cLp), gp, ml)
+                return (pack_cL(res[0]),) + res[1:]
 
         else:
 
@@ -1622,8 +1595,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     persist = pair and os.environ.get("XMIMIC_PERSIST", "0") == "1"
     assert lwp == 0 or (pk_on and not pc_on), "XMIMIC_PAIR_LWP needs XMIMIC_PACK_MSGS=1 and no XMIMIC_PACK_CARRY"
     if persist:
-        assert pk_on and not pc_on and crit2 and int(os.environ.get("XMIMIC_GRAD_COPIES", "1")) == 1, \
-            "XMIMIC_PERSIST needs two critic cards (XMIMIC_CRIT_DEV=a,b), no XMIMIC_PACK_CARRY and no XMIMIC_GRAD_COPIES"
+        assert pk_on and not pc_on and crit2, "XMIMIC_PERSIST needs two critic cards (XMIMIC_CRIT_DEV=a,b) and no XMIMIC_PACK_CARRY"
         p_of = lambda c: {k_: c[k_] for k_ in ("pi", "key", "it")}  # noqa: E731
 
         def lead_grads_pair(consts, p, ml, mwm, mc, last, _f=lead_grads_pair):
@@ -1707,11 +1679,6 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         jobs.append(partial(jax.jit(pair_apply).lower(cL, sds(gp_aval, devL), sds(ml_aval, devL)).compile, **lopts))
         if crit2:  # the same fit compiled for the second critic GPU (the last job of the pair form: the indices above stay)
             jobs.append(partial(jax.jit(crit_learner_x).lower(consts_W2, sds(cC, devC2), sds(crit_aval, devC2)).compile, **lopts))
-        g_copies = int(os.environ.get("XMIMIC_GRAD_COPIES", "1"))
-        if g_copies == 2:  # TRACK LAYOUT generation 13: second copies of the two gradient stages (jobs 7 + k and 8 + k with two critic cards)
-            assert crit2, "XMIMIC_GRAD_COPIES=2 needs two critic cards (XMIMIC_CRIT_DEV=a,b)"
-            jobs.append(partial(jg1.lower(*la).compile, **lopts_g))
-            jobs.append(partial(jg2.lower(*lb).compile, **lopts_g))
     elif split:
         la, lb = (consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c), (consts_L2, c2, pi2, sds(ml_aval, devL2), sds(mwm_aval, devL2), msg_c2)
         g_aval, st_aval, crit_aval = jax.eval_shape(lead_grads, *la)
@@ -1755,10 +1722,6 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     if crit2:
         print(f"XMIMIC_CRIT_DEV={_cd}: two critic GPUs in the pair form, the critic state travels as {[int(x.size) for x in cC]} "
               f"elements (fp32 + int bits, bf16)", flush=True)
-    pol_cB = fg_cB = None
-    if pair and int(os.environ.get("XMIMIC_GRAD_COPIES", "1")) == 2:
-        pol_cB, fg_cB = out[7 + k], out[8 + k]
-        print(f"XMIMIC_GRAD_COPIES=2: second copies of the gradient stages, distinct objects: {pol_cB is not pol_c}, {fg_cB is not out[4 + k]}", flush=True)
     if split:
         fg_c, la_c = out[4 + k], out[5 + k]
         check_c = out[6 + k] if os.environ.get("XMIMIC_SPLIT_CHECK") == "1" else None
@@ -2250,7 +2213,6 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     host_w = {k: [] for k in ("wm_disp", "wm_card", "crit_disp", "crit_card", "puts", "cpu")}  # world-model thread, per round
     host_2 = {k: [] for k in ("disp", "card", "put", "cpu")}  # learner 2's thread, per pass (cpu = thread CPU time of the dispatch)
     p_serial = os.environ.get("XMIMIC_PAIR_SERIAL", "0") == "1"  # generation 10: learner 2's dispatch after learner 1's
-    pstg = _PStager()  # generation 13 (XMIMIC_PSTAGE, off by default: every call returns its input)
     host_p = {k: [] for k in ("grad_disp", "grad_card", "sub_wb", "apply1", "wait_l2", "apply2", "apply_card", "put_pi2", "wait_wa", "wait_wb", "grad_cpu")}
 
     def w_round(msg_w, crit_msg, cx=0):
@@ -2334,7 +2296,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         host_w["crit_disp"].append(c1 - c0)
         return out_c
 
-    def l2_round(pi2, msg_l2, msg_wm2, msg_c2, fg_x=None):
+    def l2_round(pi2, msg_l2, msg_wm2, msg_c2):
         """Policy learner 2, one iteration: its gradient stage, the gradient sent to learner 1."""
         l0, lc0 = pc(), time.thread_time()
         if persist:
@@ -2345,8 +2307,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 getattr(jax.tree.leaves(g2)[0], "is_ready", bool)()
             crit2 = hold("K%d" % (st2["n"] & 1), crit2)  # (3): two holders in turn, the fit of the last pass still reads the other one
         else:
-            st2["c2"], g2, s2, crit2 = (fg_x or fg_c)(consts_L2, st2["c2"], pstg("Q", pi2, devL2), pstg("L", msg_l2, devL2), pstg("M", msg_wm2, devL2),
-                                            pstg("C", msg_c2, devL2))
+            st2["c2"], g2, s2, crit2 = fg_c(consts_L2, st2["c2"], pi2, msg_l2, msg_wm2, msg_c2)
         l1, lc1 = pc(), time.thread_time()
         if p_prof:
             jax.block_until_ready(g2)
@@ -2391,18 +2352,16 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             else:
                 fW = exW.submit(w_round, msg_w, crit_msg, 1)  # rows of batch k, critic phase of the last pair's second update
             if not p_serial:
-                f2 = exL2.submit(l2_round, pi2, msg_l2b, msg_wm2, msg_c2, fg_cB if (fg_cB is not None and (it // 2) % 2 == 1) else None)  # learner 2: gradient of update it+1
+                f2 = exL2.submit(l2_round, pi2, msg_l2b, msg_wm2, msg_c2)  # learner 2: gradient of update it+1
             gc0 = time.thread_time()
-            g_odd = pol_cB is not None and (it // 2) % 2 == 1  # (the copy of this pass, also read by learner 2's thread)
             if persist:  # learner 1: gradient of update it, every buffer at its old address
                 wait_done(last[1])  # (4)
                 gp1, crit_a = last[1] = pol_c(consts_L, hold("P", p_of(cL)), hold("l", msg_l), hold("m", msg_wm), hold("c", msg_c), last[1])
             else:
-                gp1, crit_a = (pol_cB if g_odd else pol_c)(consts_L, {**cL, "pi": pstg("P", cL["pi"], devL)} if "P" in _PSTAGE else cL, pstg("l", msg_l, devL),
-                                    pstg("m", msg_wm, devL), pstg("c", msg_c, devL))  # learner 1: gradient of update it
+                gp1, crit_a = pol_c(consts_L, cL, msg_l, msg_wm, msg_c)  # learner 1: gradient of update it
             host_p["grad_cpu"].append(time.thread_time() - gc0)
             if p_serial:  # XMIMIC_PAIR_SERIAL=1: the two gradient dispatch walks one after the other
-                f2 = exL2.submit(l2_round, pi2, msg_l2b, msg_wm2, msg_c2, fg_cB if g_odd else None)
+                f2 = exL2.submit(l2_round, pi2, msg_l2b, msg_wm2, msg_c2)
             p1 = pc()
             if p_prof:
                 jax.block_until_ready(gp1)

@@ -1,0 +1,12 @@
+iteration,train_wall_h,norm_return,n_failed,failed
+400,0.002797,0.766790,3.75,dance1_subject1|dance2_subject4|fallAndGetUp2_subject3|jumps1_subject2
+500,0.003483,0.779289,4.25,dance1_subject1|dance2_subject4|fallAndGetUp2_subject3|fightAndSports1_subject1|jumps1_subject2
+600,0.004171,0.828150,0.00,
+700,0.004857,0.835806,0.00,
+800,0.005537,0.842954,0.00,
+900,0.006218,0.838978,0.50,fallAndGetUp1_subject1
+1000,0.006904,0.850622,0.00,
+1100,0.007589,0.852610,0.00,
+1200,0.008272,0.856288,0.00,
+1300,0.008953,0.857103,0.25,jumps1_subject2
+1400,0.009636,0.858983,0.00,

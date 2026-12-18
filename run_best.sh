@@ -1,9 +1,9 @@
 #!/bin/bash
-# Run one v2 XMimic form from training to evaluation:
+# Run one XMimic form from training to evaluation:
 #   bash run_best.sh FORM LOG_DIR [SEED] [MINUTES] [extra train.py flags]
 #
-#   FORM: best1 | best2 | best3 | best4 | mach1 | mach4 (defined in train.py, FORMS).
-#   Multi-GPU forms (best2, best3, best4, mach4) use the first N cards of CUDA_VISIBLE_DEVICES
+#   FORM: best1 | best2 | best3 | best4 | mach1 | mach4 | sim2real1 | sim2real4 (defined in train.py, FORMS).
+#   Multi-GPU forms (best2, best3, best4, mach4, sim2real4) use the first N cards of CUDA_VISIBLE_DEVICES
 #   (default 0..N-1) under a dedicated local CUDA MPS daemon.
 #   Source tools/fast_env.sh first to prepare the NablaEngine training environment (sets PY_TRAIN).
 #   Evaluation runs afterwards in the pinned environment (python in PATH) on MuJoCo Warp.
@@ -16,7 +16,7 @@ for a in "${@:5}"; do case "$a" in --form|--form=*|--log_dir|--log_dir=*|--seed|
 case "$LOG" in /*) ;; *) LOG="$PWD/$LOG" ;; esac
 [ -e "$LOG" ] && { echo "run_best.sh: $LOG exists, give a new folder"; exit 2; }
 cd "$(dirname "$0")" || exit 9
-[ -f native/bin/libxmk.so ] || bash native/build_xmk.sh "$("$PY" -c 'import sys; print(sys.prefix)')" > /dev/null 2>&1 || { echo "run_best.sh: native/build_xmk.sh failed (the forms need the native kernels)"; exit 3; }
+[ -f native/bin/libxmk.so ] && [ -f native/bin/libxmdev.so ] || bash native/build_xmk.sh "$("$PY" -c 'import sys; print(sys.prefix)')" > /dev/null 2>&1 || { echo "run_best.sh: native/build_xmk.sh failed (the forms need the native kernels)"; exit 3; }
 
 MPS_DIR=""
 cleanup_mps() {
@@ -30,7 +30,7 @@ cleanup_mps() {
 trap cleanup_mps EXIT
 
 case "$P" in
-  best[234]|mach4)
+  best[234]|mach4|sim2real4)
     N=${P: -1}; ALL=0,1,2,3; ALL=${ALL:0:$((2 * N - 1))}
     CARDS=${CUDA_VISIBLE_DEVICES:-$ALL}
     # Slice the first N visible cards for the MPS daemon so clients see exactly 0..N-1.
@@ -47,11 +47,11 @@ case "$P" in
     M=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${CARDS%%,*}" | head -1)
     [ "${M:-99999}" -lt 60000 ] && export XMIMIC_TRAINER_MEM_FRACTION=${XMIMIC_TRAINER_MEM_FRACTION:-0.5}
     export CUDA_VISIBLE_DEVICES="$ALL" ;;
-  best1|mach1)
+  best1|mach1|sim2real1)
     export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
     CARDS="$CUDA_VISIBLE_DEVICES" ;;
   *)
-    echo "run_best.sh: unknown form $P (best1, best2, best3, best4, mach1, mach4)"; exit 2 ;;
+    echo "run_best.sh: unknown form $P (best1, best2, best3, best4, mach1, mach4, sim2real1, sim2real4)"; exit 2 ;;
 esac
 
 "$PY" train.py --form "$P" --iterations 100000 --max_minutes "$MIN" --seed "$SEED" --log_dir "$LOG" "${@:5}"; rc=$?
